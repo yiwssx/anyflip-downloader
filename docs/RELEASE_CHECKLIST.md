@@ -125,3 +125,14 @@ This verifier freezes the input bytes before checking them; requires a GitHub at
 **Version-to-version deployment and rollback are NOT enabled by this evidence alone.** The minimal subsequent gate is TWO independently attested, byte-verified Staging image archives at distinct reviewed source commits, both available and pinned on the isolated Host. Before any switch, obtain owner approval, a verified untouched rollback image, a protected backup/snapshot of the **dedicated** Staging jobs volume and a completed restore proof, enforce no active job/data-migration incompatibility, and define a deterministic failure rollback + health 200/unauthenticated API 401. Never reuse a previous GitHub release approval, never repoint the existing v1 `resume` Executor to a new image by altering its root lock, never delete volume or affect Production. A versioned operation requires its own reviewed fixed-hook and separate approval protocol before any execution.
 
 Keep the Stage timer disabled, the current image lock unchanged, and HDA-04/HDA-06 scoped acceptance open until independently observable new artifacts and a successful authorized cross-version transaction exist.
+
+
+## Svelte-only Staging candidate compatibility (30 Nov 2026; source proposal)
+
+A newly approved release candidate must match the current Svelte-only Web runtime rather than reuse the plain CLI binary's embedded legacy UI. The existing main-only, manual candidate workflow retains the four signed CLI outputs; it builds the separate `dist/staging/*.docker.tar` from the exact commit's tracked `Dockerfile.svelte` (the same compile-time `svelte_only` build). Before signing, a disposable CI-only token-mode instance verifies loopback health, functional token UI, served Svelte assets, authenticated empty job list and anonymous 401. No real token, host volume or deployment is used. The same exact archive bytes are attested and verified against the repository, workflow, branch and source SHA; the independent archive audit additionally requires the signed OCI source and `svelte-only` frontend labels:
+
+```bash
+python3 scripts/verify-attested-staging-archive.py ARCHIVE SOURCE_SHA sha256:ARCHIVE_BYTES sha256:IMAGE_ID --require-svelte-only
+```
+
+The historical verifier invocation and fixed A/B evidence remain valid within their historical scope, not proof of Svelte. The new strict label check supplements byte integrity and signature verification; it is not on its own a live build/host attestation. No new workflow, public release, registry push, permission, dispatch or isolated Stage switch is authorized by these source changes. A new immutable admission/rollback transaction still requires independent owner approval, protected baseline evidence, a compatible reusable Stage executor and a real candidate.
