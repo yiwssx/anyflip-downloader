@@ -306,3 +306,9 @@ See [Frontend architecture and trust boundaries](FRONTEND_ARCHITECTURE.md). All 
 - **Required CI:** exact PR-head build/Go/vet/race/govulncheck, Docker smoke, and applicable Browser E2E must all pass before merge. Initial CI discovered new `GO-2026-6859` in Go 1.26.10; the same PR updates Go modules + existing Docker builder to official fixed patch 1.26.11. No security scanner is bypassed.
 - **Accepted evidence reused:** original signed binary + independent hash proof at source `bc72fe9c959ca91c61557b41712ce0ed5b9e1c79` and the prior successful AnyFlip pinned-image owner-approved Stage resume #48. These proofs do **not** become signed image/archive evidence retroactively.
 - **Still pending:** a fresh human-dispatched signed Docker archive candidate from new reviewed main, a second distinct source-bound image archive, real Host archive/image identity proof, approved isolated Staging data snapshot/restore, a separately reviewed version-scoped switch and rollback approval, one authorized live two-version rollback acceptance. Do not trigger the release workflow or Host rollout merely by merging this PR. Existing Production, DNS, quotas, Google Workspace, Stage lock and timer must remain unchanged.
+
+
+### HDA-08 A06 — Svelte-only Staging candidate source prerequisite (30 Nov 2026)
+
+- Scope: [Deployment Control #75](https://github.com/yiwssx/rcat-deployment-control/issues/75). Align the **existing manual candidate** archive with the current Svelte-only source build, retaining historical A/B archive verification and plain CLI output. See [Release checklist](RELEASE_CHECKLIST.md#svelte-only-staging-candidate-compatibility-30-nov-2026-source-proposal).
+- Source proposal only: candidate signing/CI runtime smoke after an approved dispatch and real independent Stage admission remain pending. No new release or Host operation is claimed; old fixed A/B acceptance does not establish compatibility for a new Svelte release.
