@@ -23,7 +23,7 @@ def _json(obj):
 
 
 def create_archive(path, *, source=SOURCE, tag_source=SOURCE,
-                   duplicate=False, corrupt_layer=False):
+                   duplicate=False, corrupt_layer=False, labels=None):
     """Minimal real-shape OCI Docker-save, with distinct index and config IDs."""
     blobs = {}
 
@@ -35,7 +35,7 @@ def create_archive(path, *, source=SOURCE, tag_source=SOURCE,
     layer = blob(b"compressed-layer-placeholder")
     config = blob(_json({
         "architecture": "amd64", "os": "linux",
-        "config": {"Labels": {"org.opencontainers.image.revision": source}},
+        "config": {"Labels": {"org.opencontainers.image.revision": source, **(labels or {})}},
     }))
     manifest = blob(_json({
         "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -93,6 +93,28 @@ class SignedDockerArchiveTests(unittest.TestCase):
         self.assertFalse(result["docker_image_loaded"])
         verify.assert_called_once()
         self.assertEqual(verify.call_args.args[1], SOURCE)
+
+    @patch.object(verifier, "_verify_attestation")
+    def test_new_candidate_requires_signed_svelte_only_source_and_frontend_labels(self, verify):
+        valid = {
+            "org.opencontainers.image.source": "https://github.com/yiwssx/anyflip-downloader",
+            "th.ac.rcat.anyflip.frontend": "svelte-only",
+        }
+        digest, image_id = create_archive(self.path, labels=valid)
+        result = verifier.verify_archive(self.path, SOURCE, digest, image_id,
+                                         require_svelte_only=True)
+        self.assertEqual(result["image_id"], image_id)
+        self.assertFalse(result["production_execution_enabled"])
+        verify.assert_called_once()
+
+        for labels in ({}, {"org.opencontainers.image.source": valid["org.opencontainers.image.source"]},
+                       {"th.ac.rcat.anyflip.frontend": "svelte-only"},
+                       {**valid, "th.ac.rcat.anyflip.frontend": "legacy"},
+                       {**valid, "org.opencontainers.image.source": "https://github.com/not/trusted"}):
+            with self.subTest(labels=labels), self.assertRaisesRegex(
+                    verifier.ArtifactRefused, "required Svelte-only"):
+                digest, image_id = create_archive(self.path, labels=labels)
+                verifier.verify_archive(self.path, SOURCE, digest, image_id, require_svelte_only=True)
 
     @patch.object(verifier, "_verify_attestation")
     def test_archive_tampering_refused_before_attestation(self, verify):
