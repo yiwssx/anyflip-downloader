@@ -172,11 +172,28 @@ def verify_rotation_inputs(manifest_path, expected_sha256):
         raise VersionPairRefused("independently expected rotation SHA-256 required")
     manifest_path = Path(manifest_path)
     root = manifest_path.parent
-    info = root.lstat()
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
-            or stat.S_IMODE(info.st_mode) != 0o700
-            or root.absolute() != root.resolve(strict=True)):
+    if root.absolute() != root.resolve(strict=True):
         raise VersionPairRefused("rotation input directory must be private and canonical")
+    # Keep the validated private directory open across every subsequent read.
+    # A writable ancestor can rename/replace its path even when the directory
+    # itself is 0700. Linux procfd names retain the checked directory identity;
+    # the existing archive verifier still freezes and signs exact file bytes.
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(root_fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise VersionPairRefused("rotation input directory must be private and canonical")
+        anchored = Path("/proc/self/fd") / str(root_fd)
+        if not os.path.samestat(info, anchored.stat()):
+            raise VersionPairRefused("rotation input directory identity unavailable")
+        return _verify_rotation_inputs_in_root(anchored, manifest_path.name, expected_sha256)
+    finally:
+        os.close(root_fd)
+
+
+def _verify_rotation_inputs_in_root(root, manifest_name, expected_sha256):
+    manifest_path = root / manifest_name
     _private_input(manifest_path)
     pair = _bounded_json(manifest_path)
     if (not isinstance(pair, dict) or set(pair) != ROOT_KEYS
