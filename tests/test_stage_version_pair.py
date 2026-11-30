@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -225,6 +226,44 @@ class RotationInputsReadOnlyTests(unittest.TestCase):
             with self.assertRaises(pair.VersionPairRefused):
                 pair.verify_rotation_inputs(self.manifest, digest)
             fn.assert_not_called()
+
+    def test_parent_rename_cannot_redirect_checked_private_inputs(self):
+        digest = self.save()
+        # Simulate another user with write access to the parent of the private
+        # directory, but not the private directory contents. After all custody
+        # checks, redirect the original path to other publicly readable files.
+        replacement = self.base.with_name(self.base.name + "-replacement")
+        original_path = self.base.with_name(self.base.name + "-original")
+        replacement.mkdir()
+        self.addCleanup(lambda: shutil.rmtree(original_path, ignore_errors=True))
+        for side in ("from", "to"):
+            filename = self.request[side]["filename"]
+            other = replacement / filename
+            other.write_bytes((self.base / filename).read_bytes())
+            other.chmod(0o644)
+        original_historical = pair._historical_baseline
+        renamed = False
+
+        def rename_once(entry):
+            nonlocal renamed
+            if not renamed:
+                self.base.rename(original_path)
+                replacement.rename(self.base)
+                renamed = True
+            return original_historical(entry)
+
+        def verify_checked(path, *args, **kwargs):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.stat().st_ino,
+                             (original_path / path.name).stat().st_ino)
+            return self.fake_verifier(path, *args, **kwargs)
+
+        with patch.object(pair, "_historical_baseline", side_effect=rename_once):
+            with patch.object(pair.archive_verifier, "verify_archive",
+                              side_effect=verify_checked) as fn:
+                result = pair.verify_rotation_inputs(self.manifest, digest)
+        self.assertEqual(fn.call_count, 2)
+        self.assertEqual(result["rotation_inputs_sha256"], digest)
 
     def test_same_identity_or_unsigned_candidate_cannot_be_eligible(self):
         for key in ("source_commit", "image_id", "archive_digest", "filename"):
