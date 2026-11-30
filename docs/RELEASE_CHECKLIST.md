@@ -195,8 +195,9 @@ Before deployment of this source, a separate reviewed operator procedure must:
   accepted historical A/B identity is allowed only as a starting point.
 - Produce and protect a **new** stopped current-baseline snapshot and independent
   scratch-volume restore proof under
-  `/var/lib/rcat-staging-snapshots/anyflip-rotation`. A future reviewed
-  producer is required; the historical Legacy snapshot receipt is not valid
+  `/var/lib/rcat-staging-snapshots/anyflip-rotation`. The standalone
+  source-only producer below requires separate provisioning; the historical
+  Legacy snapshot receipt is not valid
   here. The schema 2 `rcat.anyflip.stage.rotation_snapshot` receipt binds
   app/environment, exact previous source/image ID, deterministic
   `data_sha256`, total `bytes`, and operator-proved `scratch_restored: true`.
@@ -235,8 +236,85 @@ never automatic data overwrite, retry or slot recycling. A result-publication
 failure leaves the attempt blocked, without rolling back solely for bookkeeping.
 
 **No deployment/Host readiness claim**: source and CI exercise synthetic
-interfaces only. Protected current snapshot producer, safe image import,
+interfaces only. Protected current snapshot production/proof, safe image import,
 reviewed runner wiring/exclusive maintenance, actual Host preflight,
 independent one-use approval, real transition and rollback acceptance are
 separate future prerequisites. The adapter is not installed or invoked by
 any existing runner. No new owner approvals or Host receipts are created.
+
+
+### Current-baseline v2 checkpoint producer (source-only)
+
+This is the **standalone, not installed or wired** producer for the exact v2
+receipt consumed by the rotation adapter above. It is separate from the
+historical Legacy snapshot script and never stops/starts Stage, invokes
+Compose, creates/deletes a Docker volume, writes original Stage file content,
+imports an image or restores real Stage data. It creates a protected backup
+and copies that backup into an independently provisioned empty scratch volume.
+There is no CLI, installer, service, permission or Host change in this source.
+
+A separately approved root operator must first establish exclusive Stage
+maintenance (including no competing operator/legacy runner/volume writer),
+confirm the exact current idle baseline and safely stop it, then provision the
+following fixed protected inputs. A future reviewed caller must verify the
+exact root-owned source tree and use isolated Python, loading the reviewed
+checkpoint module source rather than a bytecode cache. No issue-supplied
+paths, commands, volume names or authority; no new credentials.
+
+- Canonical protected rotation declaration `/etc/rcat-staging/anyflip-rotation/inputs/rotation.json`
+  and separate root-owned mode-0600 `checkpoint-intent.json` in that slot.
+  Its exact schema is integer `schema_version: 1`, kind
+  `rcat.anyflip.stage.checkpoint_intent`, application `anyflip-downloader`,
+  environment `staging`, `rotation_inputs_sha256` matching the canonical
+  rotation declaration, `scratch_volume: rcat-anyflip-stage-rotation-scratch`,
+  `scratch_created_at` matching actual Docker inspection, and
+  `maintenance: operator-confirmed-exclusive-stage-maintenance`.
+  The independent operator establishes this authorization; shape/digest
+  checking cannot authenticate arbitrary Issue JSON. The final rotation intent,
+  artifact-verification and any rotation attempt/result must not exist yet.
+- Newly provisioned empty root-only canonical recovery directory at
+  `/var/lib/rcat-staging-snapshots/anyflip-rotation`, mode 0700, no nested or
+  separate mount. Independently pre-provision the fixed scratch local volume
+  above with empty driver options, canonical root-controlled/private 0700
+  volume parent (custody no broader than the original Stage volume), empty
+  root-owned non-group/world-writable data directory, no users (including
+  stopped container mounters), and exactly these labels:
+  `rcat.stage.scratch=rcat.anyflip.stage.rotation-snapshot-v2` and
+  `rcat.stage.rotation_inputs_sha256=<canonical rotation input digest>`.
+  No automatic volume create/delete or permission adjustment. Unknown or
+  insufficient filesystem capacity (including two-copy block/inode overhead),
+  unsupported metadata and identity drift must fail closed.
+
+The future trusted caller invokes `produce_stopped_checkpoint()` only under
+that separately authorized maintenance. The module loads the reviewed
+rotation adapter source, acquires its global lock, confirms the real known
+STOPPED previous image, sole Stage mounter, fixed local jobs volume and
+scratch identity before and after each data walk, and commits an exclusive
+fsynced `checkpoint-attempt.json` before any backup/scratch content write.
+It copies original → new backup → empty scratch using FD-relative no-follow
+operations and verifies the existing v2 manifest digest for all three trees.
+The metadata contract includes root and descendants' uid/gid/mode/mtime,
+regular-file bytes, and rejects hard links, symlinks, xattrs, special entries,
+device boundaries and nested mounts. It does not explicitly write original
+data; filesystem reads can update access times, which are not bound by the
+consumer digest. Scratch restoration is real file-tree verification when
+performed on an actual authorized Host, **not** a live application restore
+test. CI uses temporary directories and mocked Docker inspection only.
+
+The immutable v2 `receipt.json` is published last, after the final triple
+digest/current stopped identity and journal verification. The separate
+attempt records the exact intent/input/source/image/digest and scratch
+identity; the receipt itself has exactly the existing consumer fields.
+Any partial attempt or mismatch requires operator reconciliation; no
+automatic cleanup, retry, overwrite, live restore, or receipt regeneration.
+Retain scratch data; an independently authorized operator must later handle
+its disposition. Bind the produced canonical receipt digest into the later
+root-protected rotation intent and repeat the independent artifact gate.
+
+The real Stage remains stopped. A separate approved operator would need to
+restart precisely the old image for the adapter's running/idle preflight.
+The subsequent stop must still reproduce the checkpoint digest (including
+root metadata); if the intervening restart/operation changes even supported
+tree metadata, the existing rotation refuses rather than silently
+regenerating the checkpoint. No actual Host preparation, root setup, live
+snapshot/restore, data receipt or acceptance is evidenced by this source.
