@@ -140,7 +140,7 @@ The historical verifier invocation and fixed A/B evidence remain valid within th
 
 ### Reusable signed Stage rotation input gate (source-only)
 
-For a future protected executor, the separate `rcat.anyflip.stage.rotation_inputs` declaration retains the version-pair shape and exact before/after archive identities. Its canonical SHA-256 is domain-separated from the old A/B pair by the kind; it must be supplied independently of the candidate input. In a private canonical directory (0700, caller-owned) with manifest and both signed archives (0600 regular files, no links), the read-only gate verifies:
+For a future protected executor, the separate `rcat.anyflip.stage.rotation_inputs` declaration retains the version-pair shape and exact before/after archive identities. Its canonical SHA-256 is domain-separated from the old A/B pair by the kind; it must be supplied independently of the candidate input. On Linux with procfs, in a private canonical directory (0700, caller-owned) with manifest and both signed archives (0600 regular files, no links), the read-only gate verifies through the opened directory identity, not a replaceable ancestor path:
 
 ```bash
 python3 scripts/verify-stage-version-pair.py --rotation-inputs ROTATION_MANIFEST EXPECTED_ROTATION_SHA256
