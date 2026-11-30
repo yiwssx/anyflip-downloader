@@ -94,28 +94,77 @@ jobs:
               --source-digest "$GITHUB_SHA" >/dev/null
           done
       # Manual-only. Sign exact Docker archive BYTES, not an image label or
-      # a host-local tag. No GHCR package write, public Release or deployment.
-      - name: Assemble source-bound Staging image archive
+      # a host-local tag. The Stage Web runtime now follows Dockerfile.svelte;
+      # the four plain CLI distributions above remain unchanged.
+      - name: Assemble and smoke-test source-bound Svelte-only Staging archive
         shell: bash
         env:
           CANDIDATE_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
           context="$(mktemp -d)"
-          trap 'rm -rf -- "$context"' EXIT
-          install -m 0555 "dist/anyflip-downloader_${CANDIDATE_VERSION}_linux_amd64" "$context/anyflip-downloader"
+          container=""
+          cleanup() {
+            if [[ -n "$container" ]]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi
+            rm -rf -- "$context"
+          }
+          trap cleanup EXIT
+          # Build only tracked bytes from the reviewed source, not the
+          # workspace's freshly generated legacy CLI artifacts.
+          git archive "$GITHUB_SHA" | tar -x -C "$context"
           image="rcat-anyflip-staging:sha-${GITHUB_SHA}"
           docker build --platform linux/amd64 \
-            -f deploy/staging/Dockerfile.signed-web \
+            -f "$context/Dockerfile.svelte" \
             --build-arg "SOURCE_COMMIT=${GITHUB_SHA}" \
             -t "$image" "$context"
+          actual_id="$(docker image inspect --format '{{.Id}}' "$image")"
+          actual_source="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
+          actual_frontend="$(docker image inspect --format '{{index .Config.Labels "th.ac.rcat.anyflip.frontend"}}' "$image")"
+          [[ "$actual_id" =~ ^sha256:[0-9a-f]{64}$ && "$actual_source" == "$GITHUB_SHA" && "$actual_frontend" == "svelte-only" ]]
+
+          # Disposable runner-only instance reproduces isolated Stage token
+          # mode. No actual operator credentials, job volume or host command.
+          # Omit ANYFLIP_WEB_UI deliberately: this binary must default to Svelte.
+          token="ci-staging-synthetic-token-only"
+          container="$(docker run -d --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges:true --user 10001:10001 \
+            --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+            --tmpfs /data/jobs:rw,nosuid,nodev,uid=10001,gid=10001,mode=0700 \
+            -e ANYFLIP_AUTH_MODE=token -e ANYFLIP_RBAC_ENABLED=0 \
+            -e ANYFLIP_JOB_DIR=/data/jobs -e HOME=/data/jobs \
+            -e XDG_CONFIG_HOME=/data/jobs/.config -e "ANYFLIP_WEB_TOKEN=$token" \
+            -p 127.0.0.1::8080 "$image" -web -listen 0.0.0.0:8080)"
+          mapping="$(docker port "$container" 8080/tcp)"
+          [[ "$mapping" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+          url="http://$mapping"
+          ready=0
+          for attempt in {1..30}; do
+            if curl -fsS --max-time 2 "$url/healthz" >/dev/null 2>&1; then ready=1; break; fi
+            sleep 2
+          done
+          [[ "$ready" == 1 ]]
+          curl -fsS --max-time 5 "$url/" > "$context/stage-smoke.html"
+          grep -Fq 'data-app="functional"' "$context/stage-smoke.html"
+          grep -Fq 'data-auth-mode="token"' "$context/stage-smoke.html"
+          js="$(grep -oE '/svelte/assets/[A-Za-z0-9._-]+\.js' "$context/stage-smoke.html" | head -n1)"
+          css="$(grep -oE '/svelte/assets/[A-Za-z0-9._-]+\.css' "$context/stage-smoke.html" | head -n1)"
+          [[ -n "$js" && -n "$css" ]]
+          curl -fsS --max-time 5 "$url$js" >/dev/null
+          curl -fsS --max-time 5 "$url$css" >/dev/null
+          anon="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$url/api/jobs/00000000000000000000000000000000")"
+          [[ "$anon" == 401 ]]
+          curl -fsS --max-time 5 -H "Authorization: Bearer $token" "$url/api/jobs" | \
+            python3 -c 'import json,sys; assert json.load(sys.stdin)["jobs"] == []'
+          docker rm -f "$container" >/dev/null
+          container=""
+          [[ "$(docker image inspect --format '{{.Id}}' "$image")" == "$actual_id" ]]
+          echo "SIGNED_STAGE_SVELTE_TOKEN_SMOKE=PASS (CI-only synthetic instance)"
+
           mkdir -p dist/staging
           archive="dist/staging/anyflip-web_${CANDIDATE_VERSION}_linux_amd64.docker.tar"
           docker image save --output "$archive" "$image"
           ( cd dist/staging && sha256sum "${archive##*/}" > "${archive##*/}.sha256" )
-          actual_id="$(docker image inspect --format '{{.Id}}' "$image")"
-          actual_source="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
-          [[ "$actual_id" =~ ^sha256:[0-9a-f]{64}$ && "$actual_source" == "$GITHUB_SHA" ]]
           printf '%s\n' "$actual_id" > "$archive.image-id"
           printf '%s\n' "$GITHUB_SHA" > "$archive.source-sha"
       - name: Attest the immutable Staging Docker image archive
@@ -131,11 +180,12 @@ jobs:
           archives=(dist/staging/*.docker.tar)
           [[ "${#archives[@]}" -eq 1 && -f "${archives[0]}" ]] || exit 1
           ( cd dist/staging && sha256sum -c *.docker.tar.sha256 )
-          gh attestation verify "${archives[0]}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-            --source-ref refs/heads/main \
-            --source-digest "$GITHUB_SHA" >/dev/null
+          archive="${archives[0]}"
+          archive_digest="sha256:$(cut -d ' ' -f 1 "$archive.sha256")"
+          image_id="$(cat "$archive.image-id")"
+          [[ "$(cat "$archive.source-sha")" == "$GITHUB_SHA" ]]
+          python3 scripts/verify-attested-staging-archive.py \
+            "$archive" "$GITHUB_SHA" "$archive_digest" "$image_id" --require-svelte-only
       - name: Upload unapproved candidate assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

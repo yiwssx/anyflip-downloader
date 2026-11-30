@@ -69,7 +69,7 @@ def _descriptor(tar, members, value, *, max_json=8 * 1024 * 1024):
     return _read_json(tar, members, path, max_bytes=max_json)[0]
 
 
-def _inspect_frozen_archive(path, sha, expected_image_id):
+def _inspect_frozen_archive(path, sha, expected_image_id, *, require_svelte_only=False):
     expected_tag = f"rcat-anyflip-staging:sha-{sha}"
     try:
         with tarfile.open(path, mode="r:") as tar:
@@ -142,6 +142,13 @@ def _inspect_frozen_archive(path, sha, expected_image_id):
                     or not isinstance(labels, dict)
                     or labels.get("org.opencontainers.image.revision") != sha):
                 raise ArtifactRefused("OCI config platform/source metadata mismatch")
+            # Opt-in for new autonomous candidates. Preserve historical A/B
+            # verification without turning their legacy UI into Svelte proof.
+            if (require_svelte_only
+                    and (labels.get("org.opencontainers.image.source") !=
+                         f"https://github.com/{REPOSITORY}"
+                         or labels.get("th.ac.rcat.anyflip.frontend") != "svelte-only")):
+                raise ArtifactRefused("signed OCI config is not the required Svelte-only Stage build")
             layers = manifest.get("layers")
             if (not isinstance(layers, list) or not layers
                     or docker_item["Layers"] != [
@@ -168,7 +175,7 @@ def _verify_attestation(path, sha):
         raise ArtifactRefused("trusted GitHub source attestation not verified") from None
 
 
-def verify_archive(path, sha, expected_archive_digest, expected_image_id):
+def verify_archive(path, sha, expected_archive_digest, expected_image_id, *, require_svelte_only=False):
     if (not isinstance(sha, str) or not SHA.fullmatch(sha)
             or not isinstance(expected_archive_digest, str)
             or not DIGEST.fullmatch(expected_archive_digest)
@@ -193,7 +200,8 @@ def verify_archive(path, sha, expected_archive_digest, expected_image_id):
         if "sha256:" + digest.hexdigest() != expected_archive_digest:
             raise ArtifactRefused("archive bytes do not match reviewed SHA-256")
         _verify_attestation(frozen, sha)
-        actual_id = _inspect_frozen_archive(frozen, sha, expected_image_id)
+        actual_id = _inspect_frozen_archive(frozen, sha, expected_image_id,
+                                            require_svelte_only=require_svelte_only)
     return {
         "status": "signed_staging_archive_verified",
         "source_commit": sha,
@@ -205,12 +213,15 @@ def verify_archive(path, sha, expected_archive_digest, expected_image_id):
 
 
 def main(argv):
-    if len(argv) != 5:
+    if len(argv) not in (5, 6) or (len(argv) == 6 and argv[5] != "--require-svelte-only"):
         print("usage: verify-attested-staging-archive.py ARCHIVE SOURCE_SHA "
-              "sha256:ARCHIVE_BYTES sha256:IMAGE_ID", file=sys.stderr)
+              "sha256:ARCHIVE_BYTES sha256:IMAGE_ID [--require-svelte-only]", file=sys.stderr)
         return 2
     try:
-        print(json.dumps(verify_archive(*argv[1:]), sort_keys=True))
+        result = verify_archive(*argv[1:5], require_svelte_only=(len(argv) == 6))
+        if len(argv) == 6:
+            result["required_frontend_label_verified"] = "svelte-only"
+        print(json.dumps(result, sort_keys=True))
         return 0
     except (ArtifactRefused, OSError) as e:
         print(f"REFUSED: {e}", file=sys.stderr)
