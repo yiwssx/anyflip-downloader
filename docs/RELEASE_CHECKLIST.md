@@ -326,7 +326,8 @@ metadata profile** boundary. It has no Docker client, load/tag command, CLI,
 service, installation, Host/permission change, new credential, or deployment
 authority. It cannot attest the local daemon's loaded image identity or
 prevent another daemon actor creating tags. The current rotation adapter still
-requires the actual imported image. A separately reviewed and explicitly
+requires the actual imported image. Its local inspect Id must equal the approved OCI index
+digest; the Linux manifest or config digest must never be substituted. A separately reviewed and explicitly
 authorized import path must establish the exact trusted local daemon version,
 image store/parser semantics, exclusive mutation interlock, positive tag absence
 (or refuse), no unrelated tags/overwrite, exact consumed archive bytes, and
