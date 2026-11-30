@@ -312,3 +312,6 @@ See [Frontend architecture and trust boundaries](FRONTEND_ARCHITECTURE.md). All 
 
 - Scope: [Deployment Control #75](https://github.com/yiwssx/rcat-deployment-control/issues/75). Align the **existing manual candidate** archive with the current Svelte-only source build, retaining historical A/B archive verification and plain CLI output. See [Release checklist](RELEASE_CHECKLIST.md#svelte-only-staging-candidate-compatibility-30-nov-2026-source-proposal).
 - Source proposal only: candidate signing/CI runtime smoke after an approved dispatch and real independent Stage admission remain pending. No new release or Host operation is claimed; old fixed A/B acceptance does not establish compatibility for a new Svelte release.
+
+
+- **A06 follow-on source proposal:** independent read-only rotation-input declaration and canonical digest, both signed frozen archives, strict Svelte target, and only the exact accepted historical A/B identities eligible as legacy starting points. Existing fixed hook and archived pair evidence untouched. This does not certify current Stage baseline, rollback, approval, or actual admission. See [Release checklist](RELEASE_CHECKLIST.md#reusable-signed-stage-rotation-input-gate-source-only); future protected executor/real candidate remain separate.
