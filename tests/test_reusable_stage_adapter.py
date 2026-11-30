@@ -25,6 +25,14 @@ CONTEXT = (OP, RECEIPT)
 ID = "f" * 64
 VERIFIER = types.SimpleNamespace(_historical_baseline=lambda _: False)
 HELPERS = FIXED, None, VERIFIER
+EPOCH = {"container_id": ID, "started_at": "2026-11-29T15:00:00.123456789Z",
+         "finished_at": "2026-11-30T15:00:00.123456789Z"}
+PRESERVATION_FACTS = {"baseline_state": "preserved-stopped", "prior_idle_verified": False,
+                      "prior_in_memory_work": "unknown"}
+PRESERVATION_RECEIPT = {**RECEIPT, "kind": adapter.PRESERVATION_KIND,
+                        "stopped_epoch": EPOCH}
+PRESERVATION_OP = {**OP, **PRESERVATION_FACTS}
+PRESERVATION_CONTEXT = (PRESERVATION_OP, PRESERVATION_RECEIPT)
 
 
 def authorization(op=OP):
@@ -192,6 +200,42 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(adapter.RotationRefused):
             self.check(self.runtime(), network=net)
 
+    def test_exited_epoch_strictly_requires_stop_state_and_identity(self):
+        details = {"Status": "exited", "Running": False, "Paused": False, "Restarting": False,
+                   "Dead": False, "StartedAt": EPOCH["started_at"], "FinishedAt": EPOCH["finished_at"]}
+        item = {"Id": ID, "State": details}
+        def inspect(obj, stages=None):
+            with patch.object(adapter, "_stage", side_effect=stages or [(ID, False),(ID, False)]), \
+                    patch.object(adapter, "_docker", return_value=json.dumps([obj])):
+                return adapter._stop_marker(FIXED, BEFORE)
+        self.assertEqual(inspect(item), EPOCH)
+        for changes in ({"Status": "created"}, {"Restarting": True}, {"Paused": True}, {"Dead": True},
+                        {"StartedAt": "0001-01-01T00:00:00Z"}, {"FinishedAt": "bad"},
+                        {"FinishedAt": "2026-11-28T15:00:00Z"}, {"StartedAt": None}):
+            with self.subTest(changes=changes), self.assertRaises(adapter.RotationRefused):
+                inspect({**item, "State": {**details, **changes}})
+        with self.assertRaises(adapter.RotationRefused):
+            inspect({**item, "Id": "e"*64})
+        with self.assertRaises(adapter.RotationRefused):
+            inspect(item, [(ID, False), (ID, True)])
+
+    def test_preserved_preflight_checks_epoch_and_data_never_claims_idle(self):
+        with patch.object(adapter, "_context", return_value=PRESERVATION_CONTEXT), \
+                patch.object(adapter, "_no_attempt"), \
+                patch.object(adapter, "_stage") as stage, patch.object(adapter, "_stop_marker", return_value=EPOCH) as marker, \
+                patch.object(adapter, "_unchanged_data") as data, patch.object(adapter, "_image"), \
+                patch.object(adapter, "_volume"), patch.object(adapter, "_idle") as idle:
+            result = adapter._preflight(HELPERS)
+            self.assertEqual({key:result[key] for key in PRESERVATION_FACTS}, PRESERVATION_FACTS)
+            self.assertEqual(result["operation"], PRESERVATION_OP)
+            self.assertFalse(result["staging_execution_enabled"])
+            data.assert_called_once_with(FIXED, [BEFORE], PRESERVATION_RECEIPT)
+            stage.assert_not_called()
+            idle.assert_not_called()
+            marker.side_effect = [EPOCH, {**EPOCH, "finished_at": "2026-11-30T16:00:00Z"}]
+            with self.assertRaises(adapter.RotationRefused):
+                adapter._preflight(HELPERS)
+
     def test_missing_container_foreign_bridge_refused(self):
         net = self.network()
         net["Labels"] = {}
@@ -204,19 +248,24 @@ class SwitchTests(unittest.TestCase):
     def run_case(self, *, ready_fail=False, context_drift=False, journal_error=False,
                  stop_error=False, data_changed=False, start_error=False,
                  health_error=False, changed_after_candidate=False, result_error=False,
-                 recover_start_error=False):
+                 recover_start_error=False, preservation=False, epoch_change=False):
         events = []
+        context = PRESERVATION_CONTEXT if preservation else CONTEXT
+        op, receipt = context
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             stack.enter_context(patch.object(adapter, "SLOT", Path(directory)))
-            ctx = stack.enter_context(patch.object(adapter, "_context", return_value=CONTEXT))
+            ctx = stack.enter_context(patch.object(adapter, "_context", return_value=context))
             if context_drift:
-                ctx.side_effect = [CONTEXT, CONTEXT, ({**OP,"drift":True}, RECEIPT)]
+                ctx.side_effect = [context, context, ({**op,"drift":True}, receipt)]
             stack.enter_context(patch.object(adapter, "_host"))
             ready = stack.enter_context(patch.object(adapter, "_ready"))
             if ready_fail:
                 ready.side_effect = adapter.RotationRefused("active job")
             stack.enter_context(patch.object(adapter, "_image"))
-            state = {"entry": BEFORE, "running": True, "candidate_started": False}
+            state = {"entry": BEFORE, "running": not preservation, "candidate_started": False}
+            epoch = stack.enter_context(patch.object(adapter, "_stop_marker", return_value=EPOCH))
+            if epoch_change:
+                epoch.side_effect = [EPOCH, EPOCH, {**EPOCH, "finished_at":"2026-11-30T16:00:00Z"}]
             def compose(fixed, action, entry):
                 events.append((action, entry))
                 if action == "stop":
@@ -255,7 +304,7 @@ class SwitchTests(unittest.TestCase):
             stack.enter_context(patch.object(adapter, "_unchanged_data", side_effect=data))
             stack.enter_context(patch.object(adapter, "_idle", side_effect=health))
             stack.enter_context(patch.object(adapter, "_write_once", side_effect=write))
-            auth,replay = authorization()
+            auth,replay = authorization(op)
             result = None
             try:
                 result = adapter._switch_locked(HELPERS, auth, replay)
@@ -301,6 +350,39 @@ class SwitchTests(unittest.TestCase):
                 self.assertEqual(recorded["status"],"failed_operator_recovery_required")
                 if not flags.get("recover_start_error"):
                     self.assertNotIn(("start",BEFORE),events)
+
+    def test_preserved_stopped_switch_no_restart_or_previous_idle_claim(self):
+        events,result,pending,recorded,state = self.run_case(preservation=True)
+        self.assertEqual(events, [("hash", BEFORE),("start", AFTER)])
+        self.assertTrue(pending and state["running"])
+        self.assertEqual({k:recorded[k] for k in PRESERVATION_FACTS}, PRESERVATION_FACTS)
+        self.assertEqual(recorded["status"], "stage_rotation_passed")
+        self.assertEqual(result, recorded)
+
+    def test_preservation_refuses_epoch_or_data_drift_before_candidate_activation(self):
+        for flags in ({"epoch_change": True}, {"data_changed": True}):
+            events,result,pending,recorded,state = self.run_case(preservation=True, **flags)
+            self.assertEqual(events, [("hash", BEFORE)])
+            self.assertFalse(state["running"])
+            self.assertTrue(pending)
+            self.assertIsNone(result)
+            self.assertEqual(recorded["status"], "failed_operator_recovery_required")
+
+    def test_preservation_failed_candidate_stopped_never_old_restart_or_restore(self):
+        for flags in ({"start_error": True}, {"health_error": True}, {"health_error": True,"changed_after_candidate":True}):
+            with self.subTest(flags=flags):
+                events,result,pending,recorded,state = self.run_case(preservation=True, **flags)
+                self.assertEqual(events, [("hash",BEFORE),("start",AFTER),("stop",AFTER)])
+                self.assertTrue(pending)
+                self.assertFalse(state["running"])
+                self.assertIsNone(result)
+                self.assertEqual(recorded["status"], "failed_operator_recovery_required")
+                self.assertIs(recorded["prior_idle_verified"], False)
+
+    def test_preservation_approval_domain_binds_new_facts(self):
+        auth,replay = authorization()
+        with self.assertRaises(adapter.RotationRefused):
+            adapter._approval(PRESERVATION_OP, auth, replay)
 
     def test_result_publication_failure_does_not_rollback(self):
         events,result,pending,recorded,state = self.run_case(result_error=True)

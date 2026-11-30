@@ -29,6 +29,12 @@ HEX = re.compile(r"[0-9a-f]{64}\Z")
 NETWORK = "rcat-anyflip-staging_stage_private"
 COMPATIBILITY = "operator-reviewed-forward-image-only-no-data-migration"
 MAINTENANCE = "operator-confirmed-exclusive-stage-maintenance"
+PRESERVATION_KIND = "rcat.anyflip.stage.stopped_data_preservation"
+PRESERVATION_INTENT_KIND = "rcat.anyflip.stage.stopped_data_preservation_intent"
+PRESERVATION_ACK = "acknowledge-unknown-prior-in-memory-work-no-idle-claim"
+PRESERVATION_ATTEMPT_KIND = "rcat.anyflip.stage.stopped_data_preservation_attempt"
+SCRATCH_VOLUME = "rcat-anyflip-stage-rotation-scratch"
+STOP_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z\Z")
 CODE = Path(__file__).absolute().parents[2]
 LOCK_DIR = Path("/etc/rcat-staging")
 DOCKER_CONFIG = Path("/etc/rcat-stage-exec/docker-client")
@@ -357,6 +363,45 @@ def _stage(fixed, allowed, *, running=True, missing=False):
     return ids[0], state
 
 
+def _stop_marker(fixed, before):
+    """Identify the known exited baseline, including its last start/stop epoch.
+
+    This is intentionally NOT a claim of the application's idle state at stop.
+    """
+    state = _stage(fixed, [before], running=False)
+    if state is None or state[1] is not False:
+        raise RotationRefused("exact exited baseline required")
+    rows = json.loads(_docker(fixed, ["inspect", state[0]]))
+    if not isinstance(rows, list) or len(rows) != 1:
+        raise RotationRefused("exact stopped container identity unavailable")
+    item = rows[0]
+    details = item.get("State", {})
+    marker = {"container_id": item.get("Id"), "started_at": details.get("StartedAt"),
+              "finished_at": details.get("FinishedAt")}
+    if (marker["container_id"] != state[0] or details.get("Status") != "exited"
+            or any(details.get(name) is not False for name in
+                   ("Running", "Paused", "Restarting", "Dead"))
+            or not _valid_stop_marker(marker)
+            or _stage(fixed, [before], running=False) != state):
+        raise RotationRefused("exited baseline stop epoch unavailable or changed")
+    return marker
+
+
+def _valid_stop_marker(marker):
+    if (not isinstance(marker, dict) or set(marker) != {"container_id", "started_at", "finished_at"}
+            or not isinstance(marker["container_id"], str) or not HEX.fullmatch(marker["container_id"])):
+        return False
+    try:
+        start, finish = marker["started_at"], marker["finished_at"]
+        if any(not isinstance(value, str) or not STOP_TIME.fullmatch(value) for value in (start, finish)):
+            return False
+        started, finished = (datetime.fromisoformat(value.replace("Z", "+00:00"))
+                             for value in (start, finish))
+        return started.year > 1 and finished >= started
+    except (ValueError, TypeError):
+        return False
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -507,12 +552,16 @@ def _volume(fixed):
 def _backup(fixed, snap, intent, before):
     _protected_dir(RECOVERY, private=True)
     receipt = _read(RECOVERY / "receipt.json")
+    common = {"schema_version", "kind", "application", "environment", "source_commit",
+              "image_id", "data_sha256", "bytes", "scratch_restored"}
+    preservation = receipt.get("kind") == PRESERVATION_KIND
+    expected = common | {"prior_idle_verified", "prior_in_memory_work", "checkpoint_intent_sha256",
+                         "rotation_inputs_sha256", "stopped_epoch"} if preservation else common
     if (_digest(receipt) != intent["backup_receipt_sha256"]
-            or set(receipt) != {"schema_version", "kind", "application", "environment",
-                                "source_commit", "image_id", "data_sha256", "bytes",
-                                "scratch_restored"}
-            or type(receipt["schema_version"]) is not int or receipt["schema_version"] != 2
-            or receipt["kind"] != "rcat.anyflip.stage.rotation_snapshot"
+            or set(receipt) != expected
+            or type(receipt["schema_version"]) is not int
+            or receipt["schema_version"] != (1 if preservation else 2)
+            or receipt["kind"] != (PRESERVATION_KIND if preservation else "rcat.anyflip.stage.rotation_snapshot")
             or receipt["application"] != APP or receipt["environment"] != "staging"
             or receipt["source_commit"] != before["source_commit"]
             or receipt["image_id"] != before["image_id"] or receipt["scratch_restored"] is not True
@@ -520,6 +569,36 @@ def _backup(fixed, snap, intent, before):
             or not isinstance(receipt["data_sha256"], str)
             or not DIGEST.fullmatch(receipt["data_sha256"])):
         raise RotationRefused("exact current-baseline scratch-restore receipt required")
+    if preservation:
+        request = _read(SLOT / "checkpoint-intent.json")
+        attempt = _read(RECOVERY / "checkpoint-attempt.json")
+        if (receipt["prior_idle_verified"] is not False or receipt["prior_in_memory_work"] != "unknown"
+                or not _valid_stop_marker(receipt["stopped_epoch"])
+                or receipt["rotation_inputs_sha256"] != intent["rotation_inputs_sha256"]
+                or receipt["checkpoint_intent_sha256"] != _digest(request)
+                or set(request) != {"schema_version", "kind", "application", "environment",
+                                    "rotation_inputs_sha256", "scratch_volume", "scratch_created_at",
+                                    "maintenance", "prior_work_acknowledgement"}
+                or request.get("kind") != PRESERVATION_INTENT_KIND
+                or request.get("scratch_volume") != SCRATCH_VOLUME
+                or not isinstance(request.get("scratch_created_at"), str)
+                or not 1 <= len(request["scratch_created_at"]) <= 64
+                or type(request.get("schema_version")) is not int or request["schema_version"] != 1
+                or request.get("prior_work_acknowledgement") != PRESERVATION_ACK
+                or request.get("rotation_inputs_sha256") != intent["rotation_inputs_sha256"]
+                or request.get("maintenance") != MAINTENANCE
+                or request.get("application") != APP or request.get("environment") != "staging"
+                or _digest(attempt) != _digest({
+                    "kind": PRESERVATION_ATTEMPT_KIND, "schema_version": 1,
+                    "checkpoint_intent_sha256": receipt["checkpoint_intent_sha256"],
+                    "rotation_inputs_sha256": receipt["rotation_inputs_sha256"],
+                    "source_commit": receipt["source_commit"], "image_id": receipt["image_id"],
+                    "data_sha256": receipt["data_sha256"], "bytes": receipt["bytes"],
+                    "scratch_volume": request.get("scratch_volume"),
+                    "scratch_created_at": request.get("scratch_created_at"),
+                    "prior_idle_verified": False, "prior_in_memory_work": "unknown",
+                    "stopped_epoch": receipt["stopped_epoch"]})):
+            raise RotationRefused("unknown-work preservation custody differs")
     if _data_receipt(RECOVERY / "data") != (receipt["data_sha256"], receipt["bytes"]):
         raise RotationRefused("protected recovery bytes differ from restored receipt")
     return receipt
@@ -545,7 +624,9 @@ def _context(helpers):
     _host(fixed)
     before, after = pair["from"], pair["to"]
     receipt = _backup(fixed, snap, intent, before)
-    operation = {"schema_version": 1, "kind": "rcat.anyflip.stage.rotation_operation",
+    facts = ({"baseline_state": "preserved-stopped", "prior_idle_verified": False,
+              "prior_in_memory_work": "unknown"} if receipt.get("kind") == PRESERVATION_KIND else {})
+    operation = {**facts, "schema_version": 1, "kind": "rcat.anyflip.stage.rotation_operation",
                  "application": APP, "environment": "staging",
                  "intent_sha256": _digest(intent), "rotation_inputs_sha256": _digest(pair),
                  "compose_sha256": COMPOSE_DIGEST, "backup_receipt_sha256": _digest(receipt),
@@ -562,11 +643,24 @@ def _no_attempt():
 def _ready(helpers, context):
     fixed, snap, verifier = helpers
     op, receipt = context
-    _stage(fixed, [op["from"]])
+    preservation = receipt.get("kind") == PRESERVATION_KIND
+    if preservation:
+        _stopped_ready(fixed, op["from"], receipt)
+    else:
+        _stage(fixed, [op["from"]])
     _image(fixed, op["from"], strict=not verifier._historical_baseline(op["from"]))
     _image(fixed, op["to"], strict=True)
-    _idle(fixed)
+    if not preservation:
+        _idle(fixed)
     _volume(fixed)
+
+
+def _stopped_ready(fixed, before, receipt):
+    if _stop_marker(fixed, before) != receipt["stopped_epoch"]:
+        raise RotationRefused("preserved stopped baseline epoch changed; operator reconciliation required")
+    _unchanged_data(fixed, [before], receipt)
+    if _stop_marker(fixed, before) != receipt["stopped_epoch"]:
+        raise RotationRefused("preserved stopped baseline restarted during verification")
 
 
 def preflight():
@@ -583,8 +677,10 @@ def _preflight(helpers):
     if _context(helpers) != context:
         raise RotationRefused("protected Stage slot changed during preflight")
     _no_attempt()
-    op, _ = context
-    return {"kind": "rcat.anyflip.stage.rotation_preflight", "status": "ready",
+    op, receipt = context
+    facts = ({"baseline_state": "preserved-stopped", "prior_idle_verified": False,
+              "prior_in_memory_work": "unknown"} if receipt.get("kind") == PRESERVATION_KIND else {})
+    return {**facts, "kind": "rcat.anyflip.stage.rotation_preflight", "status": "ready",
             "application": APP, "environment": "staging", "operation": op,
             "rotation_operation_digest": _digest(op), "production_execution_enabled": False,
             "staging_execution_enabled": False}
@@ -661,6 +757,17 @@ def _stop_known(helpers, op):
             raise RotationRefused("could not prove isolated Stage stopped")
 
 
+def _stop_preservation_candidate(helpers, op):
+    fixed, _, _ = helpers
+    _host(fixed)
+    known = _stage(fixed, [op["to"]], running=False, missing=True)
+    if known is not None and known[1] is True:
+        _compose(fixed, "stop", op["to"])
+        stopped = _stage(fixed, [op["to"]], running=False, missing=True)
+        if stopped is not None and stopped[1] is not False:
+            raise RotationRefused("could not prove failed candidate stopped")
+
+
 def _recover(helpers, context):
     fixed, snap, verifier = helpers
     op, previous = context
@@ -692,6 +799,7 @@ def _switch_locked(helpers, approval, replay):
     _no_attempt()
     context = _context(helpers)
     op, previous = context
+    preservation = previous.get("kind") == PRESERVATION_KIND
     auth = _approval(op, approval, replay)
     _ready(helpers, context)
     if _context(helpers) != context:
@@ -706,23 +814,32 @@ def _switch_locked(helpers, approval, replay):
         raise RotationRefused("protected Stage operation or approval changed")
     _ready(helpers, context)
     if _approval(op, approval, replay) != auth:
-        raise RotationRefused("approval expired before stop")
-    base_result = {"kind": "rcat.anyflip.stage.rotation_result", "schema_version": 1,
+        raise RotationRefused("approval expired before activation transaction")
+    facts = ({"baseline_state": "preserved-stopped", "prior_idle_verified": False,
+              "prior_in_memory_work": "unknown"} if preservation else {})
+    base_result = {**facts, "kind": "rcat.anyflip.stage.rotation_result", "schema_version": 1,
                    "application": APP, "environment": "staging",
                    "rotation_operation_digest": _digest(op), **auth,
                    "from_image_id": op["from"]["image_id"], "to_image_id": op["to"]["image_id"],
                    "production_execution_enabled": False}
+    activation_attempted = False
     try:
-        _compose(fixed, "stop", op["from"])
-        stopped = _stage(fixed, [op["from"]], running=False)
-        if stopped[1] is not False:
-            raise RotationRefused("could not prove original Stage stopped")
-        _unchanged_data(fixed, [op["from"]], previous)
+        if preservation:
+            _stopped_ready(fixed, op["from"], previous)
+        else:
+            _compose(fixed, "stop", op["from"])
+            stopped = _stage(fixed, [op["from"]], running=False)
+            if stopped[1] is not False:
+                raise RotationRefused("could not prove original Stage stopped")
+            _unchanged_data(fixed, [op["from"]], previous)
         if _context(helpers) != context or _approval(op, approval, replay) != auth:
             raise RotationRefused("protected operation changed before activation")
         _image(fixed, op["to"], strict=True)
+        if preservation and _stop_marker(fixed, op["from"]) != previous["stopped_epoch"]:
+            raise RotationRefused("preserved baseline changed immediately before activation")
         if _approval(op, approval, replay) != auth:
             raise RotationRefused("approval expired before activation")
+        activation_attempted = True
         _compose(fixed, "start", op["to"])
         _stage(fixed, [op["to"]])
         _idle(fixed)
@@ -733,15 +850,27 @@ def _switch_locked(helpers, approval, replay):
     except Exception:
         # Never touch data or a foreign/ambiguous container. A failed restore
         # leaves an operator-visible attempt; no auto retry or slot rotation.
-        try:
-            _recover(helpers, context)
-            status = "failed_previous_image_restored"
-        except Exception:
-            try:
-                _stop_known(helpers, op)
-            except Exception:
-                pass
+        if preservation:
+            # Before this candidate activation no Compose action is needed.
+            # After an attempted cold start only stop an exactly identified
+            # candidate. Never restart the old application or overwrite data.
+            if activation_attempted:
+                try:
+                    if _context(helpers) == context:
+                        _stop_preservation_candidate(helpers, op)
+                except Exception:
+                    pass
             status = "failed_operator_recovery_required"
+        else:
+            try:
+                _recover(helpers, context)
+                status = "failed_previous_image_restored"
+            except Exception:
+                try:
+                    _stop_known(helpers, op)
+                except Exception:
+                    pass
+                status = "failed_operator_recovery_required"
         try:
             _write_once(SLOT / "result.json", {**base_result, "status": status,
                                                 "running_identity_verified": False,

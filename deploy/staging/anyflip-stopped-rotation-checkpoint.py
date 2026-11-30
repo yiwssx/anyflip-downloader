@@ -46,11 +46,14 @@ def _request(a, pair_verifier):
     a._protected_dir(a.SLOT / "inputs", private=True)
     request = a._read(a.SLOT / "checkpoint-intent.json")
     pair = a._read(a.SLOT / "inputs/rotation.json")
-    if (set(request) != {"schema_version", "kind", "application", "environment",
-                        "rotation_inputs_sha256", "scratch_volume", "scratch_created_at",
-                        "maintenance"}
+    common = {"schema_version", "kind", "application", "environment", "rotation_inputs_sha256",
+              "scratch_volume", "scratch_created_at", "maintenance"}
+    preservation = request.get("kind") == a.PRESERVATION_INTENT_KIND
+    expected = common | {"prior_work_acknowledgement"} if preservation else common
+    if (set(request) != expected
             or type(request["schema_version"]) is not int or request["schema_version"] != 1
-            or request["kind"] != "rcat.anyflip.stage.checkpoint_intent"
+            or request["kind"] != (a.PRESERVATION_INTENT_KIND if preservation else "rcat.anyflip.stage.checkpoint_intent")
+            or (preservation and request["prior_work_acknowledgement"] != a.PRESERVATION_ACK)
             or request["application"] != a.APP or request["environment"] != "staging"
             or request["maintenance"] != a.MAINTENANCE
             or request["scratch_volume"] != SCRATCH
@@ -286,6 +289,10 @@ def _produce(a, helpers):
         raise a.RotationRefused("checkpoint recovery directory not fresh")
     state = _state(a, helpers, request, pair)
     stage, source, source_id, scratch, scratch_id = state
+    preservation = request["kind"] == a.PRESERVATION_INTENT_KIND
+    epoch = a._stop_marker(helpers[0], pair["from"]) if preservation else None
+    if preservation and epoch["container_id"] != stage[0]:
+        raise a.RotationRefused("stopped preservation epoch does not match Stage")
     if recovery_id in (source_id, scratch_id):
         raise a.RotationRefused("checkpoint recovery aliases a volume")
     attempt_path = a.RECOVERY / "checkpoint-attempt.json"
@@ -304,7 +311,8 @@ def _produce(a, helpers):
         elif a._read(attempt_path) != journal:
             raise a.RotationRefused("checkpoint attempt missing or changed")
         if (_root_id(a.RECOVERY) != recovery_id or _request(a, verifier) != (request, pair)
-                or _state(a, helpers, request, pair) != state):
+                or _state(a, helpers, request, pair) != state
+                or (preservation and a._stop_marker(helpers[0], pair["from"]) != epoch)):
             raise a.RotationRefused("protected checkpoint intent or stopped Stage changed")
 
     def receipt_for(path, expected_id):
@@ -332,6 +340,9 @@ def _produce(a, helpers):
                    "image_id": pair["from"]["image_id"], "data_sha256": before,
                    "bytes": total, "scratch_volume": SCRATCH,
                    "scratch_created_at": request["scratch_created_at"]}
+    if preservation:
+        journal.update(kind=a.PRESERVATION_ATTEMPT_KIND,
+                       prior_idle_verified=False, prior_in_memory_work="unknown", stopped_epoch=epoch)
     a._write_once(attempt_path, journal)
     recheck()
     data = a.RECOVERY / "data"
@@ -358,6 +369,11 @@ def _produce(a, helpers):
               "source_commit": pair["from"]["source_commit"],
               "image_id": pair["from"]["image_id"], "data_sha256": before,
               "bytes": total, "scratch_restored": True}
+    if preservation:
+        result.update(schema_version=1, kind=a.PRESERVATION_KIND,
+                      prior_idle_verified=False, prior_in_memory_work="unknown",
+                      checkpoint_intent_sha256=a._digest(request),
+                      rotation_inputs_sha256=a._digest(pair), stopped_epoch=epoch)
     a._write_once(receipt_path, result)
     return result
 
