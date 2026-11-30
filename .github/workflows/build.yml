@@ -112,6 +112,8 @@ jobs:
         python3 -m py_compile deploy/staging/anyflip-reusable-stage-adapter.py
         python3 -m unittest discover -s tests -p 'test_stopped_rotation_checkpoint.py' -q
         python3 -m py_compile deploy/staging/anyflip-stopped-rotation-checkpoint.py
+        python3 -m unittest discover -s tests -p 'test_protected_import_preparation.py' -q
+        python3 -m py_compile deploy/staging/anyflip-protected-import-preparation.py
         python3 scripts/test-google-auth-compose.py
         node --check web/google.js
         # Google-mode Compose must validate WITHOUT ANYFLIP_WEB_TOKEN.
