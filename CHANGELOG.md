@@ -12,5 +12,6 @@ All notable changes in this fork will be recorded here. Dates refer to source ch
 - P3-J2 **code-only** aggregate managed-volume accounting, free-space admission and concurrent job reservations; an actual Ubuntu filesystem hard quota is still pending.
 - Manual release-candidate packaging, version validation, checksum manifest and security-gated CI workflow. No production release claimed.
 - 2026-11-30 source proposal: align future manual signed Staging Docker archives with the Svelte-only runtime; retain plain CLI binaries and historical A/B verification. No new release or deployment claimed.
+- 2026-11-30 source proposal: read-only signed rotation input gate with strict Svelte target, independent expected digest and historical A/B starting-point compatibility only; no executor or host authority.
 
 The software produces an **image-based PDF**, not the publisher's original text/vector PDF. Public-facing deployment, live book/browser acceptance, filesystem quotas and operator authorization are still pending.

@@ -136,3 +136,14 @@ python3 scripts/verify-attested-staging-archive.py ARCHIVE SOURCE_SHA sha256:ARC
 ```
 
 The historical verifier invocation and fixed A/B evidence remain valid within their historical scope, not proof of Svelte. The new strict label check supplements byte integrity and signature verification; it is not on its own a live build/host attestation. No new workflow, public release, registry push, permission, dispatch or isolated Stage switch is authorized by these source changes. A new immutable admission/rollback transaction still requires independent owner approval, protected baseline evidence, a compatible reusable Stage executor and a real candidate.
+
+
+### Reusable signed Stage rotation input gate (source-only)
+
+For a future protected executor, the separate `rcat.anyflip.stage.rotation_inputs` declaration retains the version-pair shape and exact before/after archive identities. Its canonical SHA-256 is domain-separated from the old A/B pair by the kind; it must be supplied independently of the candidate input. On Linux with procfs, in a private canonical directory (0700, caller-owned) with manifest and both signed archives (0600 regular files, no links), the read-only gate verifies through the opened directory identity, not a replaceable ancestor path:
+
+```bash
+python3 scripts/verify-stage-version-pair.py --rotation-inputs ROTATION_MANIFEST EXPECTED_ROTATION_SHA256
+```
+
+The target always requires independently verified exact Svelte-only signed archive bytes. The starting archive also requires Svelte-only, except for either exact previously accepted historical A/B archive identity (matched against the preserved historical manifest fingerprint); that exception never allows A/B as a new incoming target. All four identity fields must differ. No production, Docker load, snapshot, current-runner proof, authorization, or mutation is performed. A matching input hash is not proof that the owner approved it. A future root-protected admission transaction must independently authenticate the current running image and isolated volume/data recovery, bind those facts to the exact rotation input digest and consume a fresh scoped owner approval before any switch. The immutable A/B hook, old verifier invocation, previous proof, and live target remain untouched.
