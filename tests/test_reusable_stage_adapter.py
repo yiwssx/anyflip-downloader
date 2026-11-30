@@ -1,0 +1,314 @@
+"""Source-only deterministic protected adapter tests; never access Host/Docker."""
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import types
+import unittest
+from unittest.mock import patch, Mock
+
+SCRIPT = Path(__file__).resolve().parents[1] / "deploy/staging/anyflip-reusable-stage-adapter.py"
+spec = importlib.util.spec_from_file_location("reusable_stage_adapter", SCRIPT)
+adapter = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(adapter)
+
+FIXED = types.SimpleNamespace(PROJECT="rcat-anyflip-staging", VOLUME="rcat-anyflip-staging-jobs",
+                              COMPOSE=Path("/fixed/compose.yaml"))
+BEFORE = {"source_commit": "a" * 40, "image_id": "sha256:" + "1" * 64}
+AFTER = {"source_commit": "b" * 40, "image_id": "sha256:" + "2" * 64}
+OP = {"from": BEFORE, "to": AFTER, "backup_data_sha256": "sha256:" + "3" * 64}
+RECEIPT = {"data_sha256": OP["backup_data_sha256"], "bytes": 5}
+CONTEXT = (OP, RECEIPT)
+ID = "f" * 64
+VERIFIER = types.SimpleNamespace(_historical_baseline=lambda _: False)
+HELPERS = FIXED, None, VERIFIER
+
+
+def authorization(op=OP):
+    op_hash = adapter._digest(op)
+    env = {"kind": "rcat.anyflip.stage.rotation_approval", "schema_version": 1,
+           "rotation_operation_digest": op_hash, "request_issue_number": 17}
+    plan = {"application": adapter.APP, "repository": adapter.REPO, "environment": "staging",
+            "source_commit": op["to"]["source_commit"], "artifact_set_digest": adapter._digest(env),
+            "requested_by_id": 48784420, "schema_version": 2}
+    approval = {"provenance": "fetched_via_authenticated_private_github_api",
+                "approval_evidence_status": "structurally_valid", "identity_separated": True,
+                "approver_actor_id": 48784420, "executor_actor_id": 354878936,
+                "github_issue_number": 17, "github_comment_id": 23,
+                "expires_at_utc": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+                "plan_sha256": adapter._digest(plan)[7:], "rotation_operation_digest": op_hash}
+    replay = {"approval_recorded_once": True, "github_comment_id": 23,
+              "plan_sha256": approval["plan_sha256"], "rotation_operation_digest": op_hash}
+    return approval, replay
+
+
+class AdmissionTests(unittest.TestCase):
+    def test_authentication_binds_before_backup_candidate_and_issue_expiry(self):
+        auth, replay = authorization()
+        self.assertEqual(adapter._approval(OP, auth, replay)["github_comment_id"], 23)
+        for op in ({**OP, "from": AFTER}, {**OP, "to": BEFORE},
+                   {**OP, "backup_data_sha256": "changed"}):
+            with self.assertRaises(adapter.RotationRefused):
+                adapter._approval(op, auth, replay)
+        for changed in ({"github_issue_number": 18}, {"executor_actor_id": 48784420},
+                        {"expires_at_utc": "2020-01-01T00:00:00Z"}, {"identity_separated": False},
+                        {"provenance": "issue_body"}, {"plan_sha256": "0" * 64}):
+            with self.subTest(changed=changed), self.assertRaises(adapter.RotationRefused):
+                adapter._approval(OP, {**auth, **changed}, replay)
+        with self.assertRaises(adapter.RotationRefused):
+            adapter._approval(OP, auth, {**replay, "approval_recorded_once": False})
+
+    def test_journal_cannot_be_replaced_or_replayed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "attempt.json"
+            adapter._write_once(path, {"attempt": 1})
+            with self.assertRaises(FileExistsError):
+                adapter._write_once(path, {"attempt": 2})
+            self.assertEqual(json.loads(path.read_text()), {"attempt": 1})
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with patch.object(adapter, "SLOT", Path(directory)), self.assertRaises(adapter.RotationRefused):
+                adapter._no_attempt()
+
+    def test_global_lock_outside_rotation_slot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(adapter, "LOCK_DIR", Path(directory)), patch.object(adapter, "_protected_dir"):
+                with adapter._rotation_lock():
+                    with self.assertRaises(BlockingIOError):
+                        with adapter._rotation_lock():
+                            self.fail("unexpected concurrent lock")
+                with adapter._rotation_lock():
+                    pass
+
+    def test_tree_digest_binds_root_and_file_metadata_rejects_unsafe_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory) / "data"
+            data.mkdir()
+            f = data / "file"
+            f.write_bytes(b"hello")
+            first, size = adapter._data_receipt(data)
+            self.assertEqual(size, 5)
+            self.assertEqual(adapter._data_receipt(data), (first, size))
+            data.chmod(0o755 if data.stat().st_mode & 0o777 == 0o700 else 0o700)
+            self.assertNotEqual(adapter._data_receipt(data)[0], first)
+            f.write_bytes(b"world")
+            self.assertNotEqual(adapter._data_receipt(data)[0], first)
+            link = data / "link"
+            for kind in ("hard", "symlink", "fifo"):
+                if kind == "hard":
+                    os.link(f, link)
+                elif kind == "symlink":
+                    link.symlink_to(f)
+                else:
+                    os.mkfifo(link)
+                with self.subTest(kind=kind), self.assertRaises(adapter.RotationRefused):
+                    adapter._data_receipt(data)
+                link.unlink()
+            with patch.object(adapter.os, "listxattr", return_value=["user.unexpected"]):
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._data_receipt(data)
+
+    def test_do_not_walk_running_volume(self):
+        with patch.object(adapter, "_stage", return_value=(ID, True)), patch.object(adapter, "_data_receipt") as read:
+            with self.assertRaises(adapter.RotationRefused):
+                adapter._unchanged_data(FIXED, [BEFORE], RECEIPT)
+            read.assert_not_called()
+
+    def test_compose_explicit_env_file_fixed_project_no_pull(self):
+        with patch.object(adapter, "_docker") as docker:
+            adapter._compose(FIXED, "start", AFTER)
+            _, args = docker.call_args.args
+            self.assertEqual(args[:10], ["compose", "--project-name", FIXED.PROJECT,
+                                          "--project-directory", "/fixed", "--env-file",
+                                          "/dev/null", "-f", str(FIXED.COMPOSE), "up"])
+            self.assertIn("--no-build", args)
+            self.assertIn("--pull", args)
+            self.assertEqual(args[-1], "anyflip-web")
+            self.assertEqual(docker.call_args.kwargs["image"], adapter._tag(AFTER))
+            with self.assertRaises(adapter.RotationRefused):
+                adapter._compose(FIXED, "down", AFTER)
+
+
+    def test_docker_argv_env_and_neutral_cwd_without_ambient_credentials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "absent"
+            result = types.SimpleNamespace(stdout="ok")
+            with patch.object(adapter, "DOCKER_CONFIG", config), patch.object(adapter, "_protected_dir"), \
+                    patch.object(adapter, "_protected_file"), patch.object(adapter.subprocess, "run", return_value=result) as call:
+                self.assertEqual(adapter._docker(FIXED, ["ps"]), "ok")
+                self.assertEqual(call.call_args.args[0], ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", "ps"])
+                kwargs = call.call_args.kwargs
+                self.assertFalse(kwargs["shell"])
+                self.assertEqual(kwargs["cwd"], "/")
+                self.assertEqual(set(kwargs["env"]), {"PATH", "LANG", "HOME", "DOCKER_CONFIG"})
+                self.assertEqual(kwargs["env"]["DOCKER_CONFIG"], str(config))
+                config.mkdir()
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._docker(FIXED, ["ps"])
+
+
+class RuntimeTests(unittest.TestCase):
+    def runtime(self):
+        return {"Name": "/rcat-anyflip-staging-anyflip-web-1", "Image": BEFORE["image_id"],
+                "Config": {"Image": adapter._tag(BEFORE), "User": "10001:10001",
+                           "Labels": {"com.docker.compose.project": FIXED.PROJECT,
+                                      "com.docker.compose.service": "anyflip-web"}},
+                "State": {"Running": True},
+                "HostConfig": {"Privileged": False, "ReadonlyRootfs": True, "CapDrop": ["ALL"],
+                               "SecurityOpt": ["no-new-privileges:true"],
+                               "PortBindings": {"8080/tcp": [{"HostIp":"127.0.0.1", "HostPort":"18094"}]}},
+                "Mounts": [{"Name": FIXED.VOLUME, "Destination": "/data/jobs", "Type": "volume", "RW": True}],
+                "NetworkSettings": {"Networks": {adapter.NETWORK: {}},
+                                    "Ports": {"8080/tcp": [{"HostIp":"127.0.0.1","HostPort":"18094"}]}}}
+
+    def network(self):
+        return {"Name": adapter.NETWORK, "Driver": "bridge", "Containers": {ID: {}},
+                "Labels": {"com.docker.compose.project": FIXED.PROJECT,
+                           "com.docker.compose.network": "stage_private"}}
+
+    def check(self, item, network=None, members=ID):
+        with patch.object(adapter, "_docker", side_effect=[ID, members,
+                          json.dumps([item]), json.dumps([network or self.network()])]):
+            return adapter._stage(FIXED, [BEFORE])
+
+    def test_exact_unique_stage_runtime(self):
+        self.assertEqual(self.check(self.runtime()), (ID, True))
+        for mutate in (lambda i: i["HostConfig"].update(CapAdd=["SYS_ADMIN"]),
+                       lambda i: i["NetworkSettings"]["Ports"].update({"22/tcp": [{"HostIp":"0.0.0.0","HostPort":"22"}]}),
+                       lambda i: i["Mounts"].append({"Name":"prod"}),
+                       lambda i: i["State"].update(Running=1),
+                       lambda i: i["Config"].update(User="0"),
+                       lambda i: i.update(Image=AFTER["image_id"])):
+            item = self.runtime()
+            mutate(item)
+            with self.assertRaises(adapter.RotationRefused):
+                self.check(item)
+        with self.assertRaises(adapter.RotationRefused):
+            self.check(self.runtime(), members=ID + "\n" + "e" * 64)
+        net = self.network()
+        net["Containers"]["e"*64] = {}
+        with self.assertRaises(adapter.RotationRefused):
+            self.check(self.runtime(), network=net)
+
+    def test_missing_container_foreign_bridge_refused(self):
+        net = self.network()
+        net["Labels"] = {}
+        with patch.object(adapter, "_docker", side_effect=["", "", json.dumps([net])]):
+            with self.assertRaises(adapter.RotationRefused):
+                adapter._stage(FIXED, [BEFORE, AFTER], running=False, missing=True)
+
+
+class SwitchTests(unittest.TestCase):
+    def run_case(self, *, ready_fail=False, context_drift=False, journal_error=False,
+                 stop_error=False, data_changed=False, start_error=False,
+                 health_error=False, changed_after_candidate=False, result_error=False,
+                 recover_start_error=False):
+        events = []
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            stack.enter_context(patch.object(adapter, "SLOT", Path(directory)))
+            ctx = stack.enter_context(patch.object(adapter, "_context", return_value=CONTEXT))
+            if context_drift:
+                ctx.side_effect = [CONTEXT, CONTEXT, ({**OP,"drift":True}, RECEIPT)]
+            stack.enter_context(patch.object(adapter, "_host"))
+            ready = stack.enter_context(patch.object(adapter, "_ready"))
+            if ready_fail:
+                ready.side_effect = adapter.RotationRefused("active job")
+            stack.enter_context(patch.object(adapter, "_image"))
+            state = {"entry": BEFORE, "running": True, "candidate_started": False}
+            def compose(fixed, action, entry):
+                events.append((action, entry))
+                if action == "stop":
+                    state["running"] = False
+                    if stop_error and len(events) == 1:
+                        raise adapter.RotationRefused("stop failed")
+                elif entry == AFTER:
+                    state.update(entry=entry, running=True, candidate_started=True)
+                    if start_error:
+                        raise adapter.RotationRefused("start failed")
+                else:
+                    state.update(entry=entry, running=True)
+                    if recover_start_error:
+                        raise adapter.RotationRefused("prior restart failed")
+            def stage(fixed, allowed, *, running=True, missing=False):
+                if state["entry"] not in allowed or (running and not state["running"]):
+                    raise adapter.RotationRefused("unknown state")
+                return ID, state["running"]
+            def data(fixed, allowed, receipt):
+                events.append(("hash", state["entry"]))
+                self.assertFalse(state["running"])
+                if data_changed or (changed_after_candidate and state["candidate_started"]):
+                    raise adapter.RotationRefused("changed data")
+            def health(fixed):
+                if health_error and state["entry"] == AFTER:
+                    raise adapter.RotationRefused("unhealthy candidate")
+            original_write = adapter._write_once
+            def write(path, value):
+                if journal_error and path.name == "attempt.json":
+                    raise OSError("fsync failed")
+                if result_error and path.name == "result.json":
+                    raise OSError("result publication failed")
+                original_write(path, value)
+            stack.enter_context(patch.object(adapter, "_compose", side_effect=compose))
+            stack.enter_context(patch.object(adapter, "_stage", side_effect=stage))
+            stack.enter_context(patch.object(adapter, "_unchanged_data", side_effect=data))
+            stack.enter_context(patch.object(adapter, "_idle", side_effect=health))
+            stack.enter_context(patch.object(adapter, "_write_once", side_effect=write))
+            auth,replay = authorization()
+            result = None
+            try:
+                result = adapter._switch_locked(HELPERS, auth, replay)
+            except (adapter.RotationRefused, OSError):
+                pass
+            pending = (Path(directory) / "attempt.json").exists()
+            result_path = Path(directory) / "result.json"
+            recorded = json.loads(result_path.read_text()) if result_path.exists() else None
+            return events, result, pending, recorded, state
+
+    def test_success_stop_hash_start_only_then_result(self):
+        events, result, pending, recorded,state = self.run_case()
+        self.assertEqual(events, [("stop",BEFORE),("hash",BEFORE),("start",AFTER)])
+        self.assertTrue(pending and state["running"])
+        self.assertEqual(recorded["status"], "stage_rotation_passed")
+        self.assertEqual(result,recorded)
+
+    def test_no_mutation_on_preflight_drift_or_prejournal_error(self):
+        for flags in ({"ready_fail":True},{"context_drift":True},{"journal_error":True}):
+            events,result,pending,recorded,state = self.run_case(**flags)
+            with self.subTest(flags=flags):
+                self.assertEqual(events, [])
+                self.assertIsNone(result)
+                self.assertIsNone(recorded)
+
+    def test_known_recovery_after_stop_start_health_failures(self):
+        for flags in ({"stop_error":True},{"start_error":True},{"health_error":True}):
+            events,result,pending,recorded,state = self.run_case(**flags)
+            with self.subTest(flags=flags):
+                self.assertTrue(pending)
+                self.assertEqual(events[-2][0],"hash")
+                self.assertEqual(events[-1],("start", BEFORE))
+                self.assertEqual(recorded["status"],"failed_previous_image_restored")
+                self.assertIsNone(result)
+
+    def test_never_restart_when_data_changed_or_recovery_failed(self):
+        for flags in ({"data_changed":True}, {"health_error":True,"changed_after_candidate":True},
+                      {"health_error":True,"recover_start_error":True}):
+            events,result,pending,recorded,state = self.run_case(**flags)
+            with self.subTest(flags=flags):
+                self.assertTrue(pending)
+                self.assertFalse(state["running"])
+                self.assertEqual(recorded["status"],"failed_operator_recovery_required")
+                if not flags.get("recover_start_error"):
+                    self.assertNotIn(("start",BEFORE),events)
+
+    def test_result_publication_failure_does_not_rollback(self):
+        events,result,pending,recorded,state = self.run_case(result_error=True)
+        self.assertEqual(events, [("stop",BEFORE),("hash",BEFORE),("start",AFTER)])
+        self.assertTrue(state["running"] and pending)
+        self.assertIsNone(recorded)
+        self.assertIsNone(result)
+
+
+if __name__ == "__main__":
+    unittest.main()

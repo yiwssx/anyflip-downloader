@@ -5,7 +5,7 @@ This is a read-only verification of release inputs, NOT a deployment planner,
 owner approval, host import, backup, rollback, or Docker client.
 """
 import hashlib
-import importlib.util
+import types
 import json
 import os
 import stat
@@ -14,9 +14,12 @@ import sys
 from pathlib import Path
 
 _ARCHIVE_VERIFIER = Path(__file__).with_name("verify-attested-staging-archive.py")
-spec = importlib.util.spec_from_file_location("rcat_verified_stage_archive", _ARCHIVE_VERIFIER)
-archive_verifier = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(archive_verifier)
+# Load the exact reviewed source, not a stale .pyc cache. In protected mode
+# the caller independently checks source file and ancestor ownership/mode.
+archive_verifier = types.ModuleType("rcat_verified_stage_archive")
+archive_verifier.__file__ = str(_ARCHIVE_VERIFIER)
+exec(compile(_ARCHIVE_VERIFIER.read_bytes(), str(_ARCHIVE_VERIFIER), "exec"),
+     archive_verifier.__dict__)
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -161,7 +164,7 @@ def _historical_baseline(entry):
     return entry == pair["from"] or entry == pair["to"]
 
 
-def verify_rotation_inputs(manifest_path, expected_sha256):
+def verify_rotation_inputs(manifest_path, expected_sha256, *, protected_offline=False):
     """Read-only artifact facts for future protected admission, NEVER deployment.
 
     Expected digest must originate outside this input (e.g. approved plan
@@ -187,12 +190,15 @@ def verify_rotation_inputs(manifest_path, expected_sha256):
         anchored = Path("/proc/self/fd") / str(root_fd)
         if not os.path.samestat(info, anchored.stat()):
             raise VersionPairRefused("rotation input directory identity unavailable")
-        return _verify_rotation_inputs_in_root(anchored, manifest_path.name, expected_sha256)
+        if type(protected_offline) is not bool or (protected_offline and os.geteuid() != 0):
+            raise VersionPairRefused("protected offline verification requires root admission")
+        return _verify_rotation_inputs_in_root(
+            anchored, manifest_path.name, expected_sha256, protected_offline=protected_offline)
     finally:
         os.close(root_fd)
 
 
-def _verify_rotation_inputs_in_root(root, manifest_name, expected_sha256):
+def _verify_rotation_inputs_in_root(root, manifest_name, expected_sha256, *, protected_offline=False):
     manifest_path = root / manifest_name
     _private_input(manifest_path)
     pair = _bounded_json(manifest_path)
@@ -211,15 +217,20 @@ def _verify_rotation_inputs_in_root(root, manifest_name, expected_sha256):
         raise VersionPairRefused("rotation inputs disagree with independently expected digest")
     for entry in (before, after):
         _private_input(root / entry["filename"])
+        if protected_offline:
+            _private_input(root / (entry["filename"] + ".attestation.jsonl"))
     from_is_historical = _historical_baseline(before)
     if _historical_baseline(after):
         raise VersionPairRefused("historical A/B is not a new Svelte rotation target")
 
     for entry, strict in ((before, not from_is_historical), (after, True)):
+        kwargs = {"require_svelte_only": strict}
+        if protected_offline:
+            kwargs["protected_offline_bundle"] = root / (entry["filename"] + ".attestation.jsonl")
         result = archive_verifier.verify_archive(
             root / entry["filename"], entry["source_commit"],
             entry["archive_digest"], entry["image_id"],
-            require_svelte_only=strict,
+            **kwargs,
         )
         if (not isinstance(result, dict)
                 or result.get("status") != "signed_staging_archive_verified"

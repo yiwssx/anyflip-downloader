@@ -7,6 +7,8 @@ gates. A source LABEL is not accepted as proof of signed provenance.
 """
 import hashlib
 import json
+import os
+import stat
 import re
 import subprocess
 import sys
@@ -175,7 +177,98 @@ def _verify_attestation(path, sha):
         raise ArtifactRefused("trusted GitHub source attestation not verified") from None
 
 
-def verify_archive(path, sha, expected_archive_digest, expected_image_id, *, require_svelte_only=False):
+def _trusted_temp():
+    # Protected admission never inherits TMPDIR. A canonical root-owned sticky
+    # /tmp prevents peers renaming the private root-owned temporary directory.
+    tmp = Path("/tmp")
+    st = tmp.lstat()
+    if (tmp != tmp.resolve(strict=True) or not stat.S_ISDIR(st.st_mode)
+            or st.st_uid != 0 or not st.st_mode & stat.S_ISVTX):
+        raise ArtifactRefused("protected temporary parent unavailable")
+    return str(tmp)
+
+
+def _verify_protected_offline_attestation(path, sha, digest, bundle):
+    """Root-admission-only local bundle verification with official default TUF trust.
+
+    May require network access to official Sigstore trust metadata; fail closed.
+    No supplied trust root or inherited credentials.
+    """
+    gh = Path("/usr/bin/gh")
+    info = gh.lstat()
+    if (os.geteuid() != 0 or not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+            or info.st_mode & 0o022 or not info.st_mode & stat.S_IXUSR):
+        raise ArtifactRefused("trusted system GitHub CLI required")
+    bundle = Path(bundle)
+    info = bundle.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+            or not 0 < info.st_size <= 1024 * 1024):
+        raise ArtifactRefused("protected offline attestation bundle required")
+    # The rotation verifier pins the private input-directory FD. Freeze the
+    # bundle in this verifier's own private directory before invoking gh.
+    frozen_bundle = path.parent / "attestation.jsonl"
+    with bundle.open("rb") as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    if not 0 < len(raw) <= 1024 * 1024:
+        raise ArtifactRefused("offline attestation bundle oversized")
+    with frozen_bundle.open("xb") as stream:
+        stream.write(raw)
+    frozen_bundle.chmod(0o600)
+    with tempfile.TemporaryDirectory(prefix="rcat-stage-gh-", dir=_trusted_temp()) as home:
+        env = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": home,
+               "XDG_CACHE_HOME": home, "GH_CONFIG_DIR": home,
+               "GH_NO_UPDATE_NOTIFIER": "1", "GH_PROMPT_DISABLED": "1"}
+        args = [str(gh), "attestation", "verify", str(path),
+                "--repo", REPOSITORY, "--signer-workflow", WORKFLOW,
+                "--source-ref", "refs/heads/main", "--source-digest", sha,
+                "--signer-digest", sha, "--deny-self-hosted-runners",
+                "--cert-oidc-issuer", "https://token.actions.githubusercontent.com",
+                "--predicate-type", "https://slsa.dev/provenance/v1",
+                "--bundle", str(frozen_bundle), "--format", "json"]
+        try:
+            raw_result = subprocess.run(
+                args, check=True, env=env, shell=False, cwd="/", stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120).stdout
+            _verified_bundle_identity(raw_result, path, sha, digest)
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired,
+                ValueError, KeyError, TypeError, AttributeError):
+            raise ArtifactRefused("trusted offline Stage provenance not verified") from None
+
+
+def _verified_bundle_identity(raw_result, path, sha, digest):
+    if len(raw_result) > 4 * 1024 * 1024:
+        raise ArtifactRefused("offline attestation result oversized")
+    result = json.loads(raw_result)
+    if not isinstance(result, list) or len(result) != 1:
+        raise ArtifactRefused("exactly one verified Stage attestation required")
+    verified = result[0]["verificationResult"]
+    certificate = verified["signature"]["certificate"]
+    trusted_uri = f"https://github.com/{WORKFLOW}@refs/heads/main"
+    expected = {
+        "sourceRepositoryIdentifier": "1426390606",
+        "sourceRepositoryOwnerIdentifier": "48784420",
+        "sourceRepositoryOwnerURI": "https://github.com/yiwssx",
+        "sourceRepositoryURI": f"https://github.com/{REPOSITORY}",
+        "sourceRepositoryRef": "refs/heads/main",
+        "sourceRepositoryDigest": sha, "buildSignerDigest": sha,
+        "buildSignerURI": trusted_uri, "subjectAlternativeName": trusted_uri,
+        "buildConfigURI": trusted_uri, "buildConfigDigest": sha,
+        "issuer": "https://token.actions.githubusercontent.com",
+        "runnerEnvironment": "github-hosted",
+        "buildTrigger": "workflow_dispatch",
+    }
+    statement = verified["statement"]
+    if (any(certificate.get(key) != value for key, value in expected.items())
+            or statement.get("predicateType") != "https://slsa.dev/provenance/v1"
+            or statement.get("subject") != [
+                {"name": path.name, "digest": {"sha256": digest[7:]}}]
+            or not isinstance(verified.get("verifiedTimestamps"), list)
+            or not verified["verifiedTimestamps"]):
+        raise ArtifactRefused("verified offline certificate/subject identity mismatch")
+
+def verify_archive(path, sha, expected_archive_digest, expected_image_id, *,
+                   require_svelte_only=False, protected_offline_bundle=None):
     if (not isinstance(sha, str) or not SHA.fullmatch(sha)
             or not isinstance(expected_archive_digest, str)
             or not DIGEST.fullmatch(expected_archive_digest)
@@ -190,16 +283,25 @@ def verify_archive(path, sha, expected_archive_digest, expected_image_id, *, req
         raise ArtifactRefused("unexpected Staging candidate filename")
 
     # Freeze source bytes before hashing, signature, and OCI inspection.
-    with tempfile.TemporaryDirectory(prefix="rcat-stage-archive-") as tmp:
+    tmp_parent = _trusted_temp() if protected_offline_bundle is not None else None
+    with tempfile.TemporaryDirectory(prefix="rcat-stage-archive-", dir=tmp_parent) as tmp:
         frozen = Path(tmp) / source.name
         digest = hashlib.sha256()
         with source.open("rb") as src, frozen.open("xb") as dst:
+            total = 0
             while block := src.read(1024 * 1024):
+                total += len(block)
+                if total > MAX_BYTES:
+                    raise ArtifactRefused("candidate archive exceeded bounded size")
                 digest.update(block)
                 dst.write(block)
         if "sha256:" + digest.hexdigest() != expected_archive_digest:
             raise ArtifactRefused("archive bytes do not match reviewed SHA-256")
-        _verify_attestation(frozen, sha)
+        if protected_offline_bundle is None:
+            _verify_attestation(frozen, sha)
+        else:
+            _verify_protected_offline_attestation(
+                frozen, sha, expected_archive_digest, protected_offline_bundle)
         actual_id = _inspect_frozen_archive(frozen, sha, expected_image_id,
                                             require_svelte_only=require_svelte_only)
     return {

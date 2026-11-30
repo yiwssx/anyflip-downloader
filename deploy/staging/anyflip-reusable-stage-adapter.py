@@ -1,0 +1,759 @@
+#!/usr/bin/env python3
+"""Protected AnyFlip-only Stage rotation adapter; NOT installed or wired.
+
+No CLI, registry pull, image import, backup creation, timer, or Production
+authority. A separately reviewed root runner must authenticate an independent
+GitHub owner approval and durably consume its issue-specific plan first.
+"""
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import fcntl
+import hashlib
+import types
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import urllib.error
+import urllib.request
+
+APP = "anyflip-downloader"
+REPO = "yiwssx/anyflip-downloader"
+SLOT = Path("/etc/rcat-staging/anyflip-rotation")
+RECOVERY = Path("/var/lib/rcat-staging-snapshots/anyflip-rotation")
+COMPOSE_DIGEST = "sha256:18d634be291336c5c077fe55ffdab0fb67b9378e524e21deaf8a60345be31aff"
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+HEX = re.compile(r"[0-9a-f]{64}\Z")
+NETWORK = "rcat-anyflip-staging_stage_private"
+COMPATIBILITY = "operator-reviewed-forward-image-only-no-data-migration"
+MAINTENANCE = "operator-confirmed-exclusive-stage-maintenance"
+CODE = Path(__file__).absolute().parents[2]
+LOCK_DIR = Path("/etc/rcat-staging")
+DOCKER_CONFIG = Path("/etc/rcat-stage-exec/docker-client")
+MAX_ENTRIES = 100000
+DATA_LIMIT = 4 * 1024 ** 3
+
+
+class RotationRefused(ValueError):
+    pass
+
+
+def _digest(value):
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return "sha256:" + hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def _protected_dir(path, *, private=False):
+    if not path.is_absolute() or path != path.resolve(strict=True):
+        raise RotationRefused("protected Stage directory must be canonical")
+    for directory in (path, *path.parents):
+        s = directory.lstat()
+        if not stat.S_ISDIR(s.st_mode) or s.st_uid != 0 or s.st_mode & 0o022:
+            raise RotationRefused("untrusted Stage directory ancestor")
+    if private and stat.S_IMODE(path.stat().st_mode) != 0o700:
+        raise RotationRefused("private Stage directory permissions invalid")
+
+
+def _protected_file(path, mode):
+    _protected_dir(path.parent)
+    s = path.lstat()
+    if (not stat.S_ISREG(s.st_mode) or s.st_uid != 0 or s.st_nlink != 1
+            or stat.S_IMODE(s.st_mode) != mode or s.st_size <= 0):
+        raise RotationRefused("protected Stage input file invalid")
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise RotationRefused("duplicate protected Stage JSON member")
+        result[key] = value
+    return result
+
+
+def _read(path):
+    _protected_file(path, 0o600)
+    with path.open("rb") as stream:
+        raw = stream.read(16385)
+    if not 0 < len(raw) <= 16384:
+        raise RotationRefused("protected Stage JSON oversized")
+    try:
+        obj = json.loads(raw, object_pairs_hook=_unique)
+    except (ValueError, UnicodeError):
+        raise RotationRefused("protected Stage JSON unreadable") from None
+    if not isinstance(obj, dict):
+        raise RotationRefused("protected Stage object required")
+    return obj
+
+
+def _write_once(path, obj):
+    # A partial journal is intentionally left in place on I/O failure.
+    # Never unlink, overwrite, or silently recycle an unresolved attempt.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                 | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as stream:
+        json.dump(obj, stream, sort_keys=True, separators=(",", ":"))
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+@contextmanager
+def _rotation_lock():
+    # Outside the rotatable slot. All future slot provisioning and privileged
+    # Stage callers MUST respect this same lock; no existing caller is wired.
+    _protected_dir(LOCK_DIR, private=True)
+    fd = os.open(LOCK_DIR, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _load(path, name):
+    _protected_file(path, 0o644)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_nlink != 1
+                or stat.S_IMODE(st.st_mode) != 0o644 or not 0 < st.st_size <= 1024 * 1024):
+            raise RotationRefused("reviewed Stage helper unavailable")
+        source = stream.read(1024 * 1024 + 1)
+        if len(source) != st.st_size:
+            raise RotationRefused("reviewed Stage source changed")
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    exec(compile(source, str(path), "exec"), module.__dict__)
+    return module
+
+
+def _helpers():
+    # Future installation must use a reviewed root-owned source tree with
+    # its existing layout. Never import helpers from Issue-supplied paths.
+    if os.geteuid() != 0:
+        raise RotationRefused("separate protected root Stage caller required")
+    _protected_dir(CODE)
+    for path in (CODE / "scripts/verify-attested-staging-archive.py",
+                 CODE / "deploy/staging/verified-version-pair-rc115-rc116.json"):
+        _protected_file(path, 0o644)
+    fixed = _load(CODE / "deploy/staging/anyflip-versioned-fixed-hook.py", "rotation_fixed")
+    pair = _load(CODE / "scripts/verify-stage-version-pair.py", "rotation_input_verifier")
+    return fixed, None, pair
+
+
+def _intent(pair_verifier):
+    _protected_dir(SLOT, private=True)
+    _protected_dir(SLOT / "inputs", private=True)
+    intent = _read(SLOT / "intent.json")
+    if (set(intent) != {"schema_version", "kind", "application", "environment",
+                        "rotation_inputs_sha256", "backup_receipt_sha256",
+                        "compatibility", "maintenance"}
+            or type(intent["schema_version"]) is not int or intent["schema_version"] != 1
+            or intent["kind"] != "rcat.anyflip.stage.rotation_intent"
+            or intent["application"] != APP or intent["environment"] != "staging"
+            or intent["compatibility"] != COMPATIBILITY or intent["maintenance"] != MAINTENANCE
+            or any(not isinstance(intent[k], str) or not DIGEST.fullmatch(intent[k])
+                   or intent[k] == "sha256:" + "0" * 64
+                   for k in ("rotation_inputs_sha256", "backup_receipt_sha256"))):
+        raise RotationRefused("independent root compatibility/maintenance intent required")
+    pair = _read(SLOT / "inputs/rotation.json")
+    if (_digest(pair) != intent["rotation_inputs_sha256"]
+            or set(pair) != pair_verifier.ROOT_KEYS
+            or type(pair["schema_version"]) is not int or pair["schema_version"] != 1
+            or pair["kind"] != pair_verifier.ROTATION_KIND
+            or pair["application"] != APP or pair["environment"] != "staging"):
+        raise RotationRefused("rotation input differs from protected intent")
+    before, after = pair_verifier._archive_entry(pair["from"]), pair_verifier._archive_entry(pair["to"])
+    if (any(before[key] == after[key] for key in pair_verifier.ARTIFACT_KEYS)
+            or pair_verifier._historical_baseline(after)):
+        raise RotationRefused("distinct forward Stage rotation required")
+    return intent, pair
+
+
+def _receipt_for(intent, pair):
+    # The actual separate admission function creates this receipt ONLY after
+    # the two downloaded archives and certificates passed the strict verifier.
+    return {"schema_version": 1, "kind": "rcat.anyflip.stage.rotation_artifacts",
+            "application": APP, "environment": "staging",
+            "intent_sha256": _digest(intent), "rotation_inputs_sha256": _digest(pair),
+            "from": pair["from"], "to": pair["to"],
+            "provenance": "protected-local-bundle-github-cli-verified-both-archives"}
+
+
+def verify_local_artifacts():
+    """Future root operator-only admission step. No load/activation/CLI command."""
+    _, _, verifier = _helpers()
+    with _rotation_lock():
+        return _verify_local_artifacts(verifier)
+
+
+def _verify_local_artifacts(verifier):
+    intent, pair = _intent(verifier)
+    if any(p.exists() or p.is_symlink() for p in
+           (SLOT / "attempt.json", SLOT / "result.json", SLOT / "artifact-verification.json")):
+        raise RotationRefused("existing admission or transaction must be reconciled first")
+    result = verifier.verify_rotation_inputs(SLOT / "inputs/rotation.json",
+                                              intent["rotation_inputs_sha256"],
+                                              protected_offline=True)
+    expected = {"status": "signed_stage_rotation_inputs_verified",
+                "application": APP, "environment": "staging",
+                "rotation_inputs_sha256": _digest(pair),
+                "from_profile": ("historical-ab" if verifier._historical_baseline(pair["from"])
+                                 else "svelte-only"),
+                "to_profile": "svelte-only",
+                "independent_owner_authority_verified": False,
+                "protected_current_runtime_verified": False,
+                "host_image_import_verified": False,
+                "host_volume_backup_restore_verified": False,
+                "versioned_switch_authorized": False,
+                "rollback_execution_enabled": False,
+                "production_execution_enabled": False}
+    for side in ("from", "to"):
+        mapping = pair[side]
+        for key in ("source_commit", "image_id", "archive_digest"):
+            expected[f"{side}_{key}"] = mapping[key]
+    if any(result.get(key) != value for key, value in expected.items()):
+        raise RotationRefused("strict verified rotation identity differs")
+    if _intent(verifier) != (intent, pair):
+        raise RotationRefused("protected intent changed during artifact verification")
+    receipt = _receipt_for(intent, pair)
+    _write_once(SLOT / "artifact-verification.json", receipt)
+    return receipt
+
+
+def _tag(entry):
+    return "rcat-anyflip-staging:sha-" + entry["source_commit"]
+
+
+def _docker(fixed, args, *, image=None):
+    # No ambient Docker context, config, credentials, CLI plugin directories,
+    # cwd .env or API host. Existing control policy keeps this path absent.
+    _protected_dir(DOCKER_CONFIG.parent, private=True)
+    if DOCKER_CONFIG.exists() or DOCKER_CONFIG.is_symlink():
+        raise RotationRefused("isolated Docker CLI config must be absent")
+    if args[0] == "compose":
+        plugins = [Path(d) / "docker-compose" for d in (
+            "/usr/local/lib/docker/cli-plugins", "/usr/local/libexec/docker/cli-plugins",
+            "/usr/lib/docker/cli-plugins", "/usr/libexec/docker/cli-plugins")]
+        present = [p for p in plugins if p.exists() or p.is_symlink()]
+        if not present:
+            raise RotationRefused("reviewed system Compose plugin required")
+        for p in present:
+            _protected_file(p, 0o755)
+    _protected_file(Path("/usr/bin/docker"), 0o755)
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C",
+           "HOME": str(DOCKER_CONFIG), "DOCKER_CONFIG": str(DOCKER_CONFIG)}
+    if image:
+        env["RCAT_STAGE_IMAGE"] = image
+    try:
+        return subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", *args],
+                              shell=False, env=env, cwd="/", stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, timeout=90, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        raise RotationRefused("isolated Stage Docker command failed") from None
+
+
+def _host(fixed):
+    result = subprocess.run(["/usr/sbin/ip", "-o", "-4", "addr", "show"],
+                            shell=False, env=fixed._ENV, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            text=True, timeout=10, check=False)
+    if result.returncode != 0 or not re.search(r"\binet 10\.10\.1\.100/[0-9]+\b", result.stdout):
+        raise RotationRefused("not approved RCAT IOT Stage host")
+    _protected_dir(fixed.LOCK.parent, private=True)
+    for path, mode in ((fixed.LOCK, 0o600), (fixed.SECRET, 0o600), (fixed.COMPOSE, 0o644)):
+        _protected_file(path, mode)
+    if fixed.LOCK.read_text("ascii").strip().split() != [
+            fixed.LEGACY[0], fixed.LEGACY[1], "rcat-anyflip-staging:sha-" + fixed.LEGACY[0]]:
+        raise RotationRefused("historical Legacy lock changed")
+    with fixed.COMPOSE.open("rb") as stream:
+        if "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest() != COMPOSE_DIGEST:
+            raise RotationRefused("reviewed isolated Stage Compose changed")
+
+
+def _image(fixed, entry, *, strict):
+    tag = _tag(entry)
+    info = json.loads(_docker(fixed, ["image", "inspect", tag]))
+    if not isinstance(info, list) or len(info) != 1:
+        raise RotationRefused("exact local signed Stage image unavailable")
+    image = info[0]
+    labels = image.get("Config", {}).get("Labels", {})
+    if (image.get("Id") != entry["image_id"] or image.get("Os") != "linux"
+            or image.get("Architecture") != "amd64"
+            or labels.get("org.opencontainers.image.revision") != entry["source_commit"]
+            or (strict and (labels.get("org.opencontainers.image.source") != f"https://github.com/{REPO}"
+                            or labels.get("th.ac.rcat.anyflip.frontend") != "svelte-only"))):
+        raise RotationRefused("local image differs from signed Stage identity")
+
+
+def _stage(fixed, allowed, *, running=True, missing=False):
+    ids = _docker(fixed, ["ps", "-aq", "--no-trunc", "--filter",
+                         "label=com.docker.compose.project=" + fixed.PROJECT]).splitlines()
+    members = _docker(fixed, ["ps", "-aq", "--no-trunc", "--filter", "volume=" + fixed.VOLUME]).splitlines()
+    if not ids and missing and not members:
+        # Refuse recovery if the remaining isolated bridge has any peer.
+        net = json.loads(_docker(fixed, ["network", "inspect", NETWORK]))
+        if (not isinstance(net, list) or len(net) != 1
+                or net[0].get("Name") != NETWORK or net[0].get("Driver") != "bridge"
+                or net[0].get("Labels", {}).get("com.docker.compose.project") != fixed.PROJECT
+                or net[0].get("Labels", {}).get("com.docker.compose.network") != "stage_private"
+                or net[0].get("Containers")):
+            raise RotationRefused("remaining Stage bridge unavailable or ambiguous")
+        return None
+    if len(ids) != 1 or members != ids or not re.fullmatch(r"[0-9a-f]{64}", ids[0]):
+        raise RotationRefused("one and only one dedicated Stage container/volume user required")
+    rows = json.loads(_docker(fixed, ["inspect", ids[0]]))
+    if not isinstance(rows, list) or len(rows) != 1:
+        raise RotationRefused("invalid Stage container inspect")
+    item = rows[0]
+    config, host = item.get("Config", {}), item.get("HostConfig", {})
+    networks = item.get("NetworkSettings", {}).get("Networks", {})
+    labels = config.get("Labels", {})
+    mounts = item.get("Mounts", [])
+    state = item.get("State", {}).get("Running")
+    if (item.get("Name") != "/rcat-anyflip-staging-anyflip-web-1"
+            or type(state) is not bool or (running and state is not True)
+            or labels.get("com.docker.compose.project") != fixed.PROJECT
+            or labels.get("com.docker.compose.service") != "anyflip-web"
+            or config.get("User") != "10001:10001"
+            or host.get("Privileged") is not False or host.get("ReadonlyRootfs") is not True
+            or host.get("CapDrop") != ["ALL"] or host.get("CapAdd") not in (None, [])
+            or not any(x in (host.get("SecurityOpt") or [])
+                       for x in ("no-new-privileges", "no-new-privileges:true"))
+            or host.get("PortBindings", {}).get("8080/tcp") != [
+                {"HostIp": "127.0.0.1", "HostPort": "18094"}]
+            or set(host.get("PortBindings", {})) != {"8080/tcp"}
+            or not isinstance(mounts, list) or len(mounts) != 1
+            or mounts[0].get("Name") != fixed.VOLUME
+            or mounts[0].get("Destination") != "/data/jobs"
+            or mounts[0].get("Type") != "volume"
+            or mounts[0].get("RW") is not True
+            or set(networks) != {NETWORK}):
+        raise RotationRefused("Stage runtime isolation differs from reviewed configuration")
+    if state is True and item.get("NetworkSettings", {}).get("Ports") != {
+            "8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18094"}]}:
+        raise RotationRefused("running Stage port not loopback-only")
+    if not any(item.get("Image") == e["image_id"] and config.get("Image") == _tag(e)
+               for e in allowed):
+        raise RotationRefused("actual running Stage image is not an approved input")
+    net = json.loads(_docker(fixed, ["network", "inspect", NETWORK]))
+    if not isinstance(net, list) or len(net) != 1:
+        raise RotationRefused("dedicated Stage network unavailable")
+    net = net[0]
+    if (net.get("Name") != NETWORK or net.get("Driver") != "bridge"
+            or net.get("Labels", {}).get("com.docker.compose.project") != fixed.PROJECT
+            or net.get("Labels", {}).get("com.docker.compose.network") != "stage_private"
+            or set(net.get("Containers") or {}) != ({ids[0]} if state else set())):
+        raise RotationRefused("unexpected Stage bridge members or identity")
+    return ids[0], state
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _status(path, bearer=None):
+    request = urllib.request.Request("http://127.0.0.1:18094" + path)
+    if bearer is not None:
+        request.add_header("Authorization", "Bearer " + bearer)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(request, timeout=4) as response:
+            return response.status, response.read(65537)
+    except urllib.error.HTTPError as error:
+        return error.code, b""
+    except (OSError, TimeoutError, urllib.error.URLError):
+        return 0, b""
+
+
+def _idle(fixed):
+    # Same accepted target/idle policy; no redirect can transmit the token.
+    if _status("/healthz")[0] != 200 or _status("/api/jobs/" + "0" * 32)[0] != 401:
+        raise RotationRefused("Stage health or unauthenticated API policy changed")
+    raw = fixed.SECRET.read_text("ascii")
+    if not re.fullmatch(r"ANYFLIP_WEB_TOKEN=[A-Za-z0-9_-]{32,128}\n?", raw):
+        raise RotationRefused("protected isolated Stage token layout changed")
+    status, body = _status("/api/jobs", raw.split("=", 1)[1].strip())
+    if status != 200 or len(body) > 65536:
+        raise RotationRefused("Stage job list unavailable")
+    try:
+        jobs = json.loads(body)["jobs"]
+    except (ValueError, KeyError, TypeError):
+        raise RotationRefused("Stage job list invalid") from None
+    # A cap can hide older active jobs. Reject it and all nonterminal states.
+    if (not isinstance(jobs, list) or len(jobs) >= 50
+            or any(not isinstance(j, dict) or j.get("stage") not in
+                   {"completed", "failed", "cancelled"} for j in jobs)):
+        raise RotationRefused("Stage jobs not proven idle")
+
+
+def _no_mount_below(path):
+    # Even same-device bind mounts are not a supported recovery tree.
+    prefix = str(path) + "/"
+    for line in Path("/proc/self/mountinfo").read_text("utf-8").splitlines():
+        fields = line.split()
+        if len(fields) < 10:
+            raise RotationRefused("mount topology unavailable")
+        target = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4])
+        if target == str(path) or target.startswith(prefix):
+            raise RotationRefused("separate Stage data mount unsupported")
+
+
+def _data_receipt(path):
+    """Quiescent ordinary local tree only. Include root mode/owner and bytes.
+
+    FD-relative no-follow opens; reject hard links, xattrs, device changes
+    and concurrent modifications. Do not run against a live app tree.
+    """
+    records, total = [], 0
+
+    def signature(st):
+        return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+                st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    def descend(fd, name, st, device, depth):
+        nonlocal total
+        if (len(records) >= MAX_ENTRIES or depth > 64 or st.st_dev != device
+                or st.st_mode & (stat.S_ISUID | stat.S_ISGID) or os.listxattr(fd)):
+            raise RotationRefused("unsupported Stage data metadata")
+        directory = stat.S_ISDIR(st.st_mode)
+        data = None
+        if not directory:
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise RotationRefused("Stage data must be single-link regular files")
+            total += st.st_size
+            if total > DATA_LIMIT:
+                raise RotationRefused("Stage data exceeds bounded recovery limit")
+            h = hashlib.sha256()
+            remaining = st.st_size
+            while remaining:
+                chunk = os.read(fd, min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise RotationRefused("Stage data changed while hashing")
+                remaining -= len(chunk)
+                h.update(chunk)
+            if os.read(fd, 1):
+                raise RotationRefused("Stage data grew while hashing")
+            data = h.hexdigest()
+        records.append([name, "d" if directory else "f", stat.S_IMODE(st.st_mode),
+                        st.st_uid, st.st_gid, st.st_mtime_ns, 0 if directory else st.st_size, data])
+        if directory:
+            # Read through an FD, never a caller-controlled pathname.
+            names = os.listdir(fd)
+            if len(names) > MAX_ENTRIES - len(records):
+                raise RotationRefused("Stage data exceeds manifest entry bound")
+            for child in sorted(names):
+                before = os.stat(child, dir_fd=fd, follow_symlinks=False)
+                if not (stat.S_ISDIR(before.st_mode) or stat.S_ISREG(before.st_mode)):
+                    raise RotationRefused("special Stage data entry")
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+                cfd = os.open(child, flags | (os.O_DIRECTORY if stat.S_ISDIR(before.st_mode) else 0),
+                              dir_fd=fd)
+                try:
+                    actual = os.fstat(cfd)
+                    if signature(before) != signature(actual):
+                        raise RotationRefused("Stage data entry replaced")
+                    descend(cfd, name + "/" + child, actual, device, depth + 1)
+                    if signature(os.stat(child, dir_fd=fd, follow_symlinks=False)) != signature(actual):
+                        raise RotationRefused("Stage data changed")
+                finally:
+                    os.close(cfd)
+        if signature(os.fstat(fd)) != signature(st):
+            raise RotationRefused("Stage data changed during verification")
+
+    # Docker canonical local path and protected snapshot path are independently
+    # checked by the caller. No symlink at the root.
+    _no_mount_below(path)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        descend(fd, ".", st, st.st_dev, 0)
+        if signature(path.lstat()) != signature(st):
+            raise RotationRefused("Stage data root changed")
+    finally:
+        os.close(fd)
+    _no_mount_below(path)
+    return _digest(records), total
+
+
+def _volume(fixed):
+    volumes = json.loads(_docker(fixed, ["volume", "inspect", fixed.VOLUME]))
+    if not isinstance(volumes, list) or len(volumes) != 1:
+        raise RotationRefused("dedicated local Stage volume unavailable")
+    meta = volumes[0]
+    root = Path(_docker(fixed, ["info", "--format", "{{.DockerRootDir}}"]))
+    path = root / "volumes" / fixed.VOLUME / "_data"
+    _protected_dir(path.parent)
+    if (meta.get("Name") != fixed.VOLUME or meta.get("Driver") != "local"
+            or meta.get("Options") not in (None, {})
+            or meta.get("Mountpoint") != str(path)
+            or meta.get("Labels", {}).get("com.docker.compose.project") != fixed.PROJECT
+            or meta.get("Labels", {}).get("com.docker.compose.volume") != "stage_jobs"
+            or path != path.resolve(strict=True) or not path.is_dir()):
+        raise RotationRefused("dedicated Stage volume identity differs")
+    return path
+
+
+def _backup(fixed, snap, intent, before):
+    _protected_dir(RECOVERY, private=True)
+    receipt = _read(RECOVERY / "receipt.json")
+    if (_digest(receipt) != intent["backup_receipt_sha256"]
+            or set(receipt) != {"schema_version", "kind", "application", "environment",
+                                "source_commit", "image_id", "data_sha256", "bytes",
+                                "scratch_restored"}
+            or type(receipt["schema_version"]) is not int or receipt["schema_version"] != 2
+            or receipt["kind"] != "rcat.anyflip.stage.rotation_snapshot"
+            or receipt["application"] != APP or receipt["environment"] != "staging"
+            or receipt["source_commit"] != before["source_commit"]
+            or receipt["image_id"] != before["image_id"] or receipt["scratch_restored"] is not True
+            or type(receipt["bytes"]) is not int or not 0 <= receipt["bytes"] <= DATA_LIMIT
+            or not isinstance(receipt["data_sha256"], str)
+            or not DIGEST.fullmatch(receipt["data_sha256"])):
+        raise RotationRefused("exact current-baseline scratch-restore receipt required")
+    if _data_receipt(RECOVERY / "data") != (receipt["data_sha256"], receipt["bytes"]):
+        raise RotationRefused("protected recovery bytes differ from restored receipt")
+    return receipt
+
+
+def _unchanged_data(fixed, allowed, receipt):
+    # Must be called only on a stopped, uniquely identified volume mounter
+    # (or none if Compose failed partway through recreation).
+    state = _stage(fixed, allowed, running=False, missing=True)
+    if state is not None and state[1] is not False:
+        raise RotationRefused("refuse to read live Stage volume for recovery")
+    volume = _volume(fixed)
+    if _data_receipt(volume) != (receipt["data_sha256"], receipt["bytes"]):
+        raise RotationRefused("Stage volume changed; data restore requires operator")
+    if _stage(fixed, allowed, running=False, missing=True) != state:
+        raise RotationRefused("Stage volume mounter changed during verification")
+
+def _context(helpers):
+    fixed, snap, pair_verifier = helpers
+    intent, pair = _intent(pair_verifier)
+    if _read(SLOT / "artifact-verification.json") != _receipt_for(intent, pair):
+        raise RotationRefused("strict local artifact-verification receipt missing or stale")
+    _host(fixed)
+    before, after = pair["from"], pair["to"]
+    receipt = _backup(fixed, snap, intent, before)
+    operation = {"schema_version": 1, "kind": "rcat.anyflip.stage.rotation_operation",
+                 "application": APP, "environment": "staging",
+                 "intent_sha256": _digest(intent), "rotation_inputs_sha256": _digest(pair),
+                 "compose_sha256": COMPOSE_DIGEST, "backup_receipt_sha256": _digest(receipt),
+                 "backup_data_sha256": receipt["data_sha256"],
+                 "from": before, "to": after}
+    return operation, receipt
+
+
+def _no_attempt():
+    if any(p.exists() or p.is_symlink() for p in (SLOT / "attempt.json", SLOT / "result.json")):
+        raise RotationRefused("prior Stage attempt requires explicit reconciliation and slot rotation")
+
+
+def _ready(helpers, context):
+    fixed, snap, verifier = helpers
+    op, receipt = context
+    _stage(fixed, [op["from"]])
+    _image(fixed, op["from"], strict=not verifier._historical_baseline(op["from"]))
+    _image(fixed, op["to"], strict=True)
+    _idle(fixed)
+    _volume(fixed)
+
+
+def preflight():
+    """Trusted root caller: read-only result; not an approval or import."""
+    helpers = _helpers()
+    with _rotation_lock():
+        return _preflight(helpers)
+
+
+def _preflight(helpers):
+    _no_attempt()
+    context = _context(helpers)
+    _ready(helpers, context)
+    if _context(helpers) != context:
+        raise RotationRefused("protected Stage slot changed during preflight")
+    _no_attempt()
+    op, _ = context
+    return {"kind": "rcat.anyflip.stage.rotation_preflight", "status": "ready",
+            "application": APP, "environment": "staging", "operation": op,
+            "rotation_operation_digest": _digest(op), "production_execution_enabled": False,
+            "staging_execution_enabled": False}
+
+
+def approval_plan(preflight_result, issue_number):
+    """Future trusted runner binds real Issue ID using existing v2 plan schema."""
+    if (type(issue_number) is not int or issue_number <= 0
+            or preflight_result != preflight()):
+        raise RotationRefused("exact current root preflight required")
+    operation = preflight_result["operation"]
+    envelope = {"kind": "rcat.anyflip.stage.rotation_approval", "schema_version": 1,
+                "rotation_operation_digest": _digest(operation),
+                "request_issue_number": issue_number}
+    return {"schema_version": 2, "application": APP, "repository": REPO,
+            "environment": "staging", "source_commit": operation["to"]["source_commit"],
+            "artifact_set_digest": _digest(envelope), "requested_by_id": 48784420,
+            "execution_enabled": False}
+
+
+def _approval(op, approval, replay):
+    if not isinstance(approval, dict) or not isinstance(replay, dict):
+        raise RotationRefused("independently audited one-use approval required")
+    issue, comment = approval.get("github_issue_number"), approval.get("github_comment_id")
+    plan_hash = approval.get("plan_sha256")
+    envelope = {"kind": "rcat.anyflip.stage.rotation_approval", "schema_version": 1,
+                "rotation_operation_digest": _digest(op), "request_issue_number": issue}
+    plan = {"application": APP, "repository": REPO, "environment": "staging",
+            "source_commit": op["to"]["source_commit"], "artifact_set_digest": _digest(envelope),
+            "requested_by_id": 48784420, "schema_version": 2}
+    try:
+        expires = datetime.fromisoformat(approval["expires_at_utc"].replace("Z", "+00:00"))
+        now = datetime.now(timezone.utc)
+        live = expires.tzinfo is not None and now < expires <= now + timedelta(minutes=30)
+    except (ValueError, KeyError, AttributeError, TypeError):
+        live = False
+    if (not live or approval.get("provenance") != "fetched_via_authenticated_private_github_api"
+            or approval.get("approval_evidence_status") != "structurally_valid"
+            or approval.get("identity_separated") is not True
+            or approval.get("approver_actor_id") != 48784420
+            or approval.get("executor_actor_id") != 354878936
+            or type(issue) is not int or issue <= 0 or type(comment) is not int or comment <= 0
+            or not isinstance(plan_hash, str) or not HEX.fullmatch(plan_hash)
+            or plan_hash != _digest(plan)[7:]
+            or approval.get("rotation_operation_digest") != _digest(op)
+            or replay.get("approval_recorded_once") is not True
+            or replay.get("github_comment_id") != comment or replay.get("plan_sha256") != plan_hash
+            or replay.get("rotation_operation_digest") != _digest(op)):
+        raise RotationRefused("fresh independently authenticated issue-bound replay evidence required")
+    return {"github_issue_number": issue, "github_comment_id": comment, "plan_sha256": plan_hash}
+
+
+def _compose(fixed, action, entry):
+    prefix = ["compose", "--project-name", fixed.PROJECT, "--project-directory",
+              str(fixed.COMPOSE.parent), "--env-file", "/dev/null", "-f", str(fixed.COMPOSE)]
+    if action == "start":
+        args = ["up", "--detach", "--no-build", "--no-deps", "--pull", "never",
+                "--force-recreate", "anyflip-web"]
+    elif action == "stop":
+        args = ["stop", "anyflip-web"]
+    else:
+        raise RotationRefused("unreviewed Stage action")
+    _docker(fixed, prefix + args, image=_tag(entry))
+
+
+def _stop_known(helpers, op):
+    fixed, _, _ = helpers
+    _host(fixed)
+    known = _stage(fixed, [op["from"], op["to"]], running=False, missing=True)
+    if known is not None and known[1] is True:
+        _compose(fixed, "stop", op["from"])
+        stopped = _stage(fixed, [op["from"], op["to"]], running=False, missing=True)
+        if stopped is not None and stopped[1] is not False:
+            raise RotationRefused("could not prove isolated Stage stopped")
+
+
+def _recover(helpers, context):
+    fixed, snap, verifier = helpers
+    op, previous = context
+    # If the protected lock changed, never use a changed plan for recovery.
+    if _context(helpers) != context:
+        raise RotationRefused("protected Stage slot changed; operator recovery required")
+    _stop_known(helpers, op)
+    # Once frozen, prove no mutation of data before allowing old-image restart.
+    _unchanged_data(fixed, [op["from"], op["to"]], previous)
+    _image(fixed, op["from"], strict=not verifier._historical_baseline(op["from"]))
+    _compose(fixed, "start", op["from"])
+    _stage(fixed, [op["from"]])
+    _idle(fixed)
+
+
+def switch_with_authenticated_approval(*, approval, replay):
+    """Internal, not a CLI. Only future trusted independently audited runner.
+
+    Caller owns authenticated GitHub and durable ledger consumption and must
+    carry the audited expiry. This module does NOT authenticate arbitrary JSON.
+    """
+    helpers = _helpers()
+    with _rotation_lock():
+        return _switch_locked(helpers, approval, replay)
+
+
+def _switch_locked(helpers, approval, replay):
+    fixed, snap, verifier = helpers
+    _no_attempt()
+    context = _context(helpers)
+    op, previous = context
+    auth = _approval(op, approval, replay)
+    _ready(helpers, context)
+    if _context(helpers) != context:
+        raise RotationRefused("protected Stage slot changed before attempt")
+    _no_attempt()
+    attempt = {"kind": "rcat.anyflip.stage.rotation_attempt", "schema_version": 1,
+               "rotation_operation_digest": _digest(op), **auth}
+    _write_once(SLOT / "attempt.json", attempt)
+    # Close the preflight/consume gap; a failed check leaves the consumed
+    # attempt intact and never invokes any Compose operation.
+    if _context(helpers) != context or _approval(op, approval, replay) != auth:
+        raise RotationRefused("protected Stage operation or approval changed")
+    _ready(helpers, context)
+    if _approval(op, approval, replay) != auth:
+        raise RotationRefused("approval expired before stop")
+    base_result = {"kind": "rcat.anyflip.stage.rotation_result", "schema_version": 1,
+                   "application": APP, "environment": "staging",
+                   "rotation_operation_digest": _digest(op), **auth,
+                   "from_image_id": op["from"]["image_id"], "to_image_id": op["to"]["image_id"],
+                   "production_execution_enabled": False}
+    try:
+        _compose(fixed, "stop", op["from"])
+        stopped = _stage(fixed, [op["from"]], running=False)
+        if stopped[1] is not False:
+            raise RotationRefused("could not prove original Stage stopped")
+        _unchanged_data(fixed, [op["from"]], previous)
+        if _context(helpers) != context or _approval(op, approval, replay) != auth:
+            raise RotationRefused("protected operation changed before activation")
+        _image(fixed, op["to"], strict=True)
+        if _approval(op, approval, replay) != auth:
+            raise RotationRefused("approval expired before activation")
+        _compose(fixed, "start", op["to"])
+        _stage(fixed, [op["to"]])
+        _idle(fixed)
+        if _context(helpers) != context:
+            raise RotationRefused("protected Stage operation changed during switch")
+        result = {**base_result, "status": "stage_rotation_passed",
+                  "running_identity_verified": True, "health_verified": True}
+    except Exception:
+        # Never touch data or a foreign/ambiguous container. A failed restore
+        # leaves an operator-visible attempt; no auto retry or slot rotation.
+        try:
+            _recover(helpers, context)
+            status = "failed_previous_image_restored"
+        except Exception:
+            try:
+                _stop_known(helpers, op)
+            except Exception:
+                pass
+            status = "failed_operator_recovery_required"
+        try:
+            _write_once(SLOT / "result.json", {**base_result, "status": status,
+                                                "running_identity_verified": False,
+                                                "health_verified": False})
+        except (OSError, ValueError):
+            pass
+        raise RotationRefused("Stage rotation failed; do not replay; review protected attempt") from None
+    # A result-publication failure is not a reason to restart a known healthy
+    # candidate. Keep the consumed attempt blocked for operator reconciliation.
+    _write_once(SLOT / "result.json", result)
+    return result
+
+
+if __name__ == "__main__":
+    raise SystemExit("REFUSED: no CLI; separate protected Stage runner required")

@@ -147,3 +147,96 @@ python3 scripts/verify-stage-version-pair.py --rotation-inputs ROTATION_MANIFEST
 ```
 
 The target always requires independently verified exact Svelte-only signed archive bytes. The starting archive also requires Svelte-only, except for either exact previously accepted historical A/B archive identity (matched against the preserved historical manifest fingerprint); that exception never allows A/B as a new incoming target. All four identity fields must differ. No production, Docker load, snapshot, current-runner proof, authorization, or mutation is performed. A matching input hash is not proof that the owner approved it. A future root-protected admission transaction must independently authenticate the current running image and isolated volume/data recovery, bind those facts to the exact rotation input digest and consume a fresh scoped owner approval before any switch. The immutable A/B hook, old verifier invocation, previous proof, and live target remain untouched.
+
+
+### Protected reusable Stage rotation adapter (source-only)
+
+Scope: Deployment Control [#75/A06](https://github.com/yiwssx/rcat-deployment-control/issues/75).
+This is a standalone future **root-caller interface for the fixed AnyFlip Stage**
+(`10.10.1.100`, isolated project, one local jobs volume, loopback port 18094),
+not a CLI, installer, systemd unit, generic bundle runner, release or Host
+admission. Existing fixed L/A/B hook, historical snapshot and acceptance are
+unchanged. No Production/8094, tunnel, DNS, permission, registry pull,
+image import or destructive data restore path exists.
+
+Before deployment of this source, a separate reviewed operator procedure must:
+
+- Install the exact reviewed source tree in canonical root-owned non-group/world-writable
+  ancestors, verify its source hashes, and load the adapter from exact checked
+  source bytes in an isolated Python environment (no untrusted paths/bytecode).
+  Review root-installed system Docker/Compose and a compatible official GitHub
+  CLI at `/usr/bin/gh`; keep existing `DOCKER_CONFIG` absent and use only the
+  local Docker socket. No credentials are inherited by the verifier. GitHub CLI
+  verifies local bundles with **official default Sigstore TUF trust**; obtaining
+  that trust metadata may require approved network access. Refuse if unavailable.
+- Ensure exclusive maintenance (no inbound Stage job requests, other Host
+  operators, legacy runner/timer, volume writers or slot provisioning during
+  the transaction). The adapter locks the root `/etc/rcat-staging` directory;
+  future provisioning and the runner must respect the same lock. Existing
+  callers are **not** wired or interlocked by this change.
+- Independently prepare root-only canonical rotation inputs under
+  `/etc/rcat-staging/anyflip-rotation/inputs`, including both exact signed
+  Docker archive files, their corresponding `.attestation.jsonl` sidecars
+  and `rotation.json` using the existing read-only version-pair schema.
+  Root-owned private intent (`intent.json`, schema 1,
+  `rcat.anyflip.stage.rotation_intent`) binds the canonical rotation and
+  backup receipt SHA-256 digests, app/environment and independently approved
+  compatibility and exclusive maintenance assertions. No Issue-supplied
+  file paths, trust roots, commands or identities. Only `verify_local_artifacts()`
+  may create the exclusive artifact-verification receipt after both actual
+  archives and exact signer/source/immutable repository/owner certificate
+  identities verify. Independent cryptographic verification of the candidate
+  elsewhere does not replace this Host-local verification.
+- Separately import the exact two signed images using a reviewed,
+  protected import procedure which freezes verified bytes through Docker load,
+  rejects unintended OCI/Docker tags/other images and conflicting existing
+  tags, and checks actual local exact ID/source/profile. This adapter **does
+  not import**; both images must already be present and exact. The old
+  accepted historical A/B identity is allowed only as a starting point.
+- Produce and protect a **new** stopped current-baseline snapshot and independent
+  scratch-volume restore proof under
+  `/var/lib/rcat-staging-snapshots/anyflip-rotation`. A future reviewed
+  producer is required; the historical Legacy snapshot receipt is not valid
+  here. The schema 2 `rcat.anyflip.stage.rotation_snapshot` receipt binds
+  app/environment, exact previous source/image ID, deterministic
+  `data_sha256`, total `bytes`, and operator-proved `scratch_restored: true`.
+  The protected copy at `data` must match the FD-relative bounded manifest
+  from the **stopped** original and scratch restore, including root and
+  descendant uid/gid/mode/mtime and file content, with no symlink, hard link,
+  extended attribute, special entry, nested mount or device boundary.
+  The producer must preserve and prove these supported fields; unsupported
+  filesystem metadata is a refusal, never an authorization to discard data.
+- `preflight()` then returns read-only facts (no execution authority), proving
+  the exact previous running image, candidate local image and isolated idle
+  health, protected intent, artifacts and recovery. `approval_plan()` binds
+  the real issue number and immutable before/after/archive/backup operation.
+  Its v2 `artifact_set_digest` is a **domain-separated rotation operation
+  envelope**, **not** the generic five-component release bundle. Therefore
+  it is incompatible with the existing generic runner as-is.
+- A separately reviewed protected runner must independently authenticate the
+  owner GitHub comment with fresh expiry, separate executor ID, exact canonical
+  plan hash and operation digest, consume its durable replay ledger once, and
+  pass the resulting sanitized values to `switch_with_authenticated_approval`.
+  Existing control audit results must carry authenticated comment expiry and
+  exact rotation binding through that future integration; never fabricate an
+  audit dictionary or treat preflight/a bare boolean as approval.
+
+The transaction rechecks intent/approval/idle, durably writes an exclusive
+attempt journal before any Compose command, stops the exact previous image,
+proves the isolated stopped volume still matches the verified recovery digest,
+then starts only the defined candidate without pull/build. Success rechecks
+running identity and health/unauthenticated access/idle, not mutable live
+volume data. A non-ready immediate health check is a conservative failure;
+a future operator may separately review a bounded startup grace. On failure,
+only when the dedicated Stage is known stopped and its supported data tree is
+unchanged may the exact previous image be restarted. Changed data, ambiguous
+runtime, partial journal or failed recovery requires operator reconciliation;
+never automatic data overwrite, retry or slot recycling. A result-publication
+failure leaves the attempt blocked, without rolling back solely for bookkeeping.
+
+**No deployment/Host readiness claim**: source and CI exercise synthetic
+interfaces only. Protected current snapshot producer, safe image import,
+reviewed runner wiring/exclusive maintenance, actual Host preflight,
+independent one-use approval, real transition and rollback acceptance are
+separate future prerequisites. The adapter is not installed or invoked by
+any existing runner. No new owner approvals or Host receipts are created.
