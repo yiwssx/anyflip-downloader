@@ -318,3 +318,71 @@ root metadata); if the intervening restart/operation changes even supported
 tree metadata, the existing rotation refuses rather than silently
 regenerating the checkpoint. No actual Host preparation, root setup, live
 snapshot/restore, data receipt or acceptance is evidenced by this source.
+
+### Protected candidate import preparation (source-only, no importer)
+
+The standalone preparation library closes only the **signed-byte custody and
+metadata profile** boundary. It has no Docker client, load/tag command, CLI,
+service, installation, Host/permission change, new credential, or deployment
+authority. It cannot attest the local daemon's loaded image identity or
+prevent another daemon actor creating tags. The current rotation adapter still
+requires the actual imported image. A separately reviewed and explicitly
+authorized import path must establish the exact trusted local daemon version,
+image store/parser semantics, exclusive mutation interlock, positive tag absence
+(or refuse), no unrelated tags/overwrite, exact consumed archive bytes, and
+post-import image/namespace identity before attempting any import.
+
+Only **after** the checkpoint, final rotation intent, and existing protected
+two-archive attestation receipt, a separately approved root operator prepares
+these fixed inputs. The future trusted caller must verify installed source
+identity and use isolated Python, never Issue-supplied paths or commands.
+
+- Existing root-only canonical slot and inputs at
+  `/etc/rcat-staging/anyflip-rotation`; its `import-intent.json` is an independent
+  mode-0600 root file, exact fields: integer `schema_version: 1`,
+  `kind: rcat.anyflip.stage.import_preparation_intent`,
+  `application: anyflip-downloader`, `environment: staging`,
+  `rotation_inputs_sha256`, `intent_sha256`, `artifact_verification_sha256`
+  (canonical digests of the corresponding existing objects),
+  `candidate_archive_digest` (exact to-entry archive digest),
+  `candidate_bundle_digest` (independently computed nonzero SHA-256 of the
+  candidate's local attestation bundle bytes), and
+  `maintenance: operator-confirmed-exclusive-stage-maintenance`.
+  A shape-valid root record is not independently authenticated GitHub approval.
+- A separately provisioned empty mode-0700 root-only canonical subdirectory
+  `import-preparation` inside the slot, not a separate mount. No recovery or
+  scratch data writes, no mutation of a previous prepared directory.
+- Both exact source archives/bundles and pair verification remain as before.
+  Only the candidate archive and its bundle are copied into the private
+  preparation directory. A conservative disk/inode capacity check includes
+  both copies and shared verifier's trusted temporary location; competing disk
+  users can still cause a fail-closed partial attempt.
+
+Under the existing global lock, `prepare_protected_candidate()` checks that
+the root intent, pair, protected existing artifact receipt and new preparation
+intent agree; refuses any prior rotation or preparation attempt; writes and
+fsyncs a write-once `attempt.json`; copies the exact bounded archive and bundle
+via no-follow FD checks and exclusive destination creation; re-verifies the
+existing trusted GitHub bundle/certificate/subject and OCI graph on those private
+copies. Official Sigstore trust metadata may require network. Closed-world
+metadata inspection accepts only the reviewed rc.117-compatible canonical USTAR
+Docker/OCI format: fixed top-level tag aliases, single Linux AMD64 manifest,
+at most one constrained BuildKit attestation, no unknown entries, unused blobs,
+duplicate JSON keys, noncanonical name or raw header, unsupported extensions,
+nonzero padding or trailing content. The strict profile deliberately refuses
+unknown future archive layouts pending separate review. Layer payloads are
+hashed, not unpacked or tested against a Docker parser. Internal BuildKit
+metadata is not the external GitHub signature.
+
+The immutable mode-0600 `plan.json` is written last after rechecking exact
+candidate/bundle SHA-256, journal/slot identity and directory contents. It
+distinguishes OCI index, Linux manifest and config digests and declares
+`docker_image_loaded`, `host_image_import_verified`, `staging_execution_enabled`
+and `production_execution_enabled` all false. It is **not** import authority,
+not an operator receipt, and is not read by the existing rotation adapter.
+An independently approved future importer must recheck protected bytes and
+state on handoff, use exactly the verified bytes, and establish safe local
+daemon behavior; the preparation alone is not permission to run Docker load.
+Partial failure preserves evidence, requiring explicit reconciliation; no
+automatic cleanup/retry or overwrite. Synthetic local tests/CI do not establish
+actual Host custody or import success.
