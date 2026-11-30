@@ -84,6 +84,56 @@ class SignedDockerArchiveTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / FILENAME
 
+    def test_verified_bundle_identity_exact_cert_numeric_ids_and_subject(self):
+        digest = "sha256:" + "1" * 64
+        uri = f"https://github.com/{verifier.WORKFLOW}@refs/heads/main"
+        cert = {"sourceRepositoryIdentifier": "1426390606",
+                "sourceRepositoryOwnerIdentifier": "48784420",
+                "sourceRepositoryOwnerURI": "https://github.com/yiwssx",
+                "sourceRepositoryURI": f"https://github.com/{verifier.REPOSITORY}",
+                "sourceRepositoryRef": "refs/heads/main",
+                "sourceRepositoryDigest": SOURCE, "buildSignerDigest": SOURCE,
+                "buildConfigDigest": SOURCE, "buildConfigURI": uri,
+                "buildSignerURI": uri, "subjectAlternativeName": uri,
+                "issuer": "https://token.actions.githubusercontent.com",
+                "runnerEnvironment": "github-hosted", "buildTrigger": "workflow_dispatch"}
+        statement = {"predicateType": "https://slsa.dev/provenance/v1",
+                     "subject": [{"name": self.path.name, "digest": {"sha256": digest[7:]}}]}
+        evidence = {"signature": {"certificate": cert}, "statement": statement,
+                    "verifiedTimestamps": [{"type": "Tlog"}]}
+        def check():
+            verifier._verified_bundle_identity(_json([{"verificationResult": evidence}]),
+                                              self.path, SOURCE, digest)
+        check()
+        for k in cert:
+            original = cert[k]
+            cert[k] = "wrong"
+            with self.subTest(k=k), self.assertRaises(verifier.ArtifactRefused):
+                check()
+            cert[k] = original
+        evidence["verifiedTimestamps"] = []
+        with self.assertRaises(verifier.ArtifactRefused):
+            check()
+        evidence["verifiedTimestamps"] = [{"type": "Tlog"}]
+        statement["subject"][0]["digest"]["sha256"] = "0" * 64
+        with self.assertRaises(verifier.ArtifactRefused):
+            check()
+
+    @patch.object(verifier, "_verify_attestation")
+    @patch.object(verifier, "_verify_protected_offline_attestation")
+    def test_protected_bundle_uses_frozen_archive_and_not_online_legacy(self, bundle_verify, old):
+        archive_digest, index_id = create_archive(self.path)
+        bundle = self.path.with_name(self.path.name + ".attestation.jsonl")
+        with patch.object(verifier, "_trusted_temp", return_value=str(self.path.parent)):
+            verifier.verify_archive(self.path, SOURCE, archive_digest, index_id,
+                                    protected_offline_bundle=bundle)
+        old.assert_not_called()
+        bundle_verify.assert_called_once()
+        frozen, sha, digest, actual_bundle = bundle_verify.call_args.args
+        self.assertNotEqual(frozen, self.path)
+        self.assertEqual((frozen.name, sha, digest, actual_bundle),
+                         (self.path.name, SOURCE, archive_digest, bundle))
+
     @patch.object(verifier, "_verify_attestation")
     def test_genuine_oci_shape_binds_archive_index_id_source_and_tag(self, verify):
         archive_digest, index_id = create_archive(self.path)
