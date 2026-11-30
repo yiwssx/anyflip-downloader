@@ -7,6 +7,8 @@ owner approval, host import, backup, rollback, or Docker client.
 import hashlib
 import importlib.util
 import json
+import os
+import stat
 import re
 import sys
 from pathlib import Path
@@ -105,12 +107,147 @@ def verify_version_pair(manifest_path):
     }
 
 
+# Independent reusable artifact INPUT verification. The existing fixed A/B
+# path and its authority are intentionally unchanged. The rotation declaration
+# is domain-separated from the historical pair and is not an execution receipt.
+ROTATION_KIND = "rcat.anyflip.stage.rotation_inputs"
+HISTORICAL_PAIR = Path(__file__).resolve().parents[1] / "deploy/staging/verified-version-pair-rc115-rc116.json"
+HISTORICAL_PAIR_SHA256 = "sha256:73d90d47890272a52e3ce6c9895a754de3f8f7abe2495751ac12e74a59067334"
+
+
+def _canonical_digest(value):
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return "sha256:" + hashlib.sha256(raw.encode("ascii")).hexdigest()
+
+
+def _unique_members(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise VersionPairRefused("duplicate rotation JSON field")
+        result[key] = value
+    return result
+
+
+def _bounded_json(path):
+    with path.open("rb") as stream:
+        raw = stream.read(8193)
+    if not 0 < len(raw) <= 8192:
+        raise VersionPairRefused("rotation manifest missing or oversized")
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_members)
+    except (UnicodeError, json.JSONDecodeError):
+        raise VersionPairRefused("rotation manifest JSON unreadable") from None
+
+
+def _private_input(path):
+    # This checks local file custody only, not authenticated authority. In an
+    # actual root executor the caller must separately prove its trusted source
+    # and accepted runtime/rollback state before using these data.
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+            or not 0 < info.st_size):
+        raise VersionPairRefused("rotation input must be a private owned regular file")
+
+
+def _historical_baseline(entry):
+    # Permit exactly the already accepted A/B archive identities as a
+    # one-way compatibility starting point; never admit arbitrary legacy or
+    # return to A/B as an autonomous candidate target.
+    pair = _bounded_json(HISTORICAL_PAIR)
+    if _canonical_digest(pair) != HISTORICAL_PAIR_SHA256:
+        raise VersionPairRefused("compiled historical A/B manifest digest mismatch")
+    return entry == pair["from"] or entry == pair["to"]
+
+
+def verify_rotation_inputs(manifest_path, expected_sha256):
+    """Read-only artifact facts for future protected admission, NEVER deployment.
+
+    Expected digest must originate outside this input (e.g. approved plan
+    reconciliation); this function cannot authenticate that authority.
+    """
+    if (not isinstance(expected_sha256, str) or not DIGEST.fullmatch(expected_sha256)
+            or expected_sha256 == "sha256:" + "0" * 64):
+        raise VersionPairRefused("independently expected rotation SHA-256 required")
+    manifest_path = Path(manifest_path)
+    root = manifest_path.parent
+    info = root.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o700
+            or root.absolute() != root.resolve(strict=True)):
+        raise VersionPairRefused("rotation input directory must be private and canonical")
+    _private_input(manifest_path)
+    pair = _bounded_json(manifest_path)
+    if (not isinstance(pair, dict) or set(pair) != ROOT_KEYS
+            or type(pair["schema_version"]) is not int or pair["schema_version"] != 1
+            or pair["kind"] != ROTATION_KIND
+            or pair["application"] != "anyflip-downloader"
+            or pair["environment"] != "staging"):
+        raise VersionPairRefused("unsupported or non-staging rotation input")
+    before, after = _archive_entry(pair["from"]), _archive_entry(pair["to"])
+    if any(before[key] == after[key] for key in ARTIFACT_KEYS):
+        raise VersionPairRefused("rotation requires distinct source/archive/image identities")
+    if any(entry["source_commit"] == "0" * 40 for entry in (before, after)):
+        raise VersionPairRefused("placeholder source commit forbidden")
+    if _canonical_digest(pair) != expected_sha256:
+        raise VersionPairRefused("rotation inputs disagree with independently expected digest")
+    for entry in (before, after):
+        _private_input(root / entry["filename"])
+    from_is_historical = _historical_baseline(before)
+    if _historical_baseline(after):
+        raise VersionPairRefused("historical A/B is not a new Svelte rotation target")
+
+    for entry, strict in ((before, not from_is_historical), (after, True)):
+        result = archive_verifier.verify_archive(
+            root / entry["filename"], entry["source_commit"],
+            entry["archive_digest"], entry["image_id"],
+            require_svelte_only=strict,
+        )
+        if (not isinstance(result, dict)
+                or result.get("status") != "signed_staging_archive_verified"
+                or any(result.get(key) != entry[key]
+                       for key in ("source_commit", "archive_digest", "image_id"))
+                or result.get("docker_image_loaded") is not False
+                or result.get("production_execution_enabled") is not False):
+            raise VersionPairRefused("independently signed rotation input receipt disagrees")
+    return {
+        "schema_version": 1,
+        "kind": "rcat.anyflip.stage.rotation_inputs_result",
+        "status": "signed_stage_rotation_inputs_verified",
+        "application": "anyflip-downloader",
+        "environment": "staging",
+        "rotation_inputs_sha256": expected_sha256,
+        "from_source_commit": before["source_commit"],
+        "to_source_commit": after["source_commit"],
+        "from_archive_digest": before["archive_digest"],
+        "to_archive_digest": after["archive_digest"],
+        "from_image_id": before["image_id"],
+        "to_image_id": after["image_id"],
+        "from_profile": "historical-ab" if from_is_historical else "svelte-only",
+        "to_profile": "svelte-only",
+        "independent_owner_authority_verified": False,
+        "protected_current_runtime_verified": False,
+        "host_image_import_verified": False,
+        "host_volume_backup_restore_verified": False,
+        "versioned_switch_authorized": False,
+        "rollback_execution_enabled": False,
+        "production_execution_enabled": False,
+    }
+
+
 def main(args):
-    if len(args) != 2:
+    if len(args) != 2 and not (len(args) == 4 and args[1] == "--rotation-inputs"):
         print("usage: verify-stage-version-pair.py /trusted/path/version-pair.json", file=sys.stderr)
+        print("       verify-stage-version-pair.py --rotation-inputs MANIFEST EXPECTED_SHA256",
+              file=sys.stderr)
         return 2
     try:
-        print(json.dumps(verify_version_pair(args[1]), sort_keys=True))
+        if len(args) == 2:
+            result = verify_version_pair(args[1])
+        else:
+            result = verify_rotation_inputs(args[2], args[3])
+        print(json.dumps(result, sort_keys=True))
         return 0
     except (OSError, VersionPairRefused, archive_verifier.ArtifactRefused) as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
