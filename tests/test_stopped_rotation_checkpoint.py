@@ -36,6 +36,10 @@ REQUEST = {"schema_version": 1, "kind": "rcat.anyflip.stage.checkpoint_intent",
            "application": a.APP, "environment": "staging", "rotation_inputs_sha256": a._digest(PAIR),
            "scratch_volume": c.SCRATCH, "scratch_created_at": "2026-11-30T00:00:00Z",
            "maintenance": a.MAINTENANCE}
+PRESERVATION_REQUEST = {**REQUEST, "kind": a.PRESERVATION_INTENT_KIND,
+                        "prior_work_acknowledgement": a.PRESERVATION_ACK}
+EPOCH = {"container_id": "f" * 64, "started_at": "2026-11-29T15:00:00.123456789Z",
+         "finished_at": "2026-11-30T15:00:00.123456789Z"}
 
 
 class CopyTests(unittest.TestCase):
@@ -117,6 +121,18 @@ class ProtectedRequestTests(unittest.TestCase):
                 with self.assertRaises(a.RotationRefused):
                     c._request(a, v)
 
+    def test_preservation_requires_explicit_unknown_work_acknowledgement(self):
+        with patch.object(a, "_protected_dir"), patch.object(a, "_read", side_effect=[PRESERVATION_REQUEST, PAIR]):
+            self.assertEqual(c._request(a, v), (PRESERVATION_REQUEST, PAIR))
+        invalid = [dict(REQUEST, prior_work_acknowledgement=a.PRESERVATION_ACK),
+                   dict(PRESERVATION_REQUEST, prior_work_acknowledgement="idle"),
+                   dict(PRESERVATION_REQUEST, prior_work_acknowledgement=True),
+                   dict(PRESERVATION_REQUEST, prior_idle_verified=True)]
+        for request in invalid:
+            with self.subTest(request=request), patch.object(a, "_protected_dir"), \
+                    patch.object(a, "_read", side_effect=[request, PAIR]), self.assertRaises(a.RotationRefused):
+                c._request(a, v)
+
     def test_exact_preprovisioned_scratch_local_empty_mounters_labels(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -150,14 +166,16 @@ class ProtectedRequestTests(unittest.TestCase):
 class TransactionTests(unittest.TestCase):
     def run_case(self, *, live=False, occupied=False, before_journal_error=False,
                  copy_error=False, drift_after_backup=False, corrupt_scratch=False,
-                 result_error=False, existing_intent=False, changed_journal=False):
+                 result_error=False, existing_intent=False, changed_journal=False,
+                 preservation=False, epoch_drift=False):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp).resolve()
             slot, recovery, src, scratch = [root / p for p in ("slot", "recovery", "src", "scratch")]
             for d in (slot, recovery, src, scratch):
                 d.mkdir()
             (slot / "inputs").mkdir()
-            (slot / "checkpoint-intent.json").write_text(json.dumps(REQUEST))
+            request = PRESERVATION_REQUEST if preservation else REQUEST
+            (slot / "checkpoint-intent.json").write_text(json.dumps(request))
             (slot / "inputs/rotation.json").write_text(json.dumps(PAIR))
             (src / "job").write_bytes(b"private test fixture")
             digest = a._data_receipt(src)
@@ -172,8 +190,10 @@ class TransactionTests(unittest.TestCase):
             stack.enter_context(patch.object(a, "_host"))
             stage = stack.enter_context(patch.object(a, "_stage", return_value=("f"*64, live)))
             stack.enter_context(patch.object(a, "_image"))
+            marker = stack.enter_context(patch.object(a, "_stop_marker", return_value=EPOCH))
             stack.enter_context(patch.object(a, "_volume", return_value=src))
             stack.enter_context(patch.object(c, "_scratch", return_value=scratch))
+            stack.enter_context(patch.object(a, "_scratch_volume", return_value=scratch))
             # CI user cannot provide real root ownership; retain actual empty check.
             def fresh(mod, path):
                 if any(path.iterdir()):
@@ -190,6 +210,8 @@ class TransactionTests(unittest.TestCase):
                 original_copy(mod, s, d, sid, did)
                 if drift_after_backup:
                     stage.return_value = ("f"*64, True)
+                if epoch_drift:
+                    marker.return_value = {**EPOCH, "started_at": "2026-11-30T15:00:00Z"}
                 if corrupt_scratch and d == scratch:
                     (d / "job").write_bytes(b"corrupt")
                 if changed_journal:
@@ -212,7 +234,42 @@ class TransactionTests(unittest.TestCase):
             if result:
                 self.assertEqual(result["data_sha256"], digest[0])
                 self.assertEqual(result["bytes"], digest[1])
-                self.assertEqual(a._backup(FIXED, None, {"backup_receipt_sha256": a._digest(result)}, BEFORE), result)
+                intent = {"backup_receipt_sha256": a._digest(result), "rotation_inputs_sha256": a._digest(PAIR)}
+                self.assertEqual(a._backup(FIXED, None, intent, BEFORE), result)
+                if preservation:
+                    self.assertEqual(result["kind"], a.PRESERVATION_KIND)
+                    self.assertIs(result["prior_idle_verified"], False)
+                    self.assertEqual(result["prior_in_memory_work"], "unknown")
+                    self.assertEqual(result["stopped_epoch"], EPOCH)
+                    for change in ({"schema_version": 2}, {"prior_idle_verified": True}, {"stopped_epoch": {}},
+                                   {"prior_in_memory_work": "none"}):
+                        bad = {**result, **change}
+                        (recovery / "receipt.json").write_text(json.dumps(bad))
+                        with self.assertRaises(a.RotationRefused):
+                            a._backup(FIXED, None, {**intent, "backup_receipt_sha256": a._digest(bad)}, BEFORE)
+                    (recovery / "receipt.json").write_text(json.dumps(result))
+                    journal_path = recovery / "checkpoint-attempt.json"
+                    journal = json.loads(journal_path.read_text())
+                    for bad in ({**journal, "prior_idle_verified": True}, {**journal, "schema_version": True}):
+                        journal_path.write_text(json.dumps(bad))
+                        with self.assertRaises(a.RotationRefused):
+                            a._backup(FIXED, None, intent, BEFORE)
+                    journal_path.write_text(json.dumps(journal))
+                    a._preserved_scratch_ready(FIXED, result)
+                    with patch.object(a, "_scratch_volume", side_effect=a.RotationRefused("scratch missing")):
+                        with self.assertRaises(a.RotationRefused):
+                            a._preserved_scratch_ready(FIXED, result)
+                    with patch.object(a, "_scratch_volume", side_effect=[scratch, src]):
+                        with self.assertRaises(a.RotationRefused):
+                            a._preserved_scratch_ready(FIXED, result)
+                    (scratch / "job").write_bytes(b"corrupt after verified restoration")
+                    with self.assertRaises(a.RotationRefused):
+                        a._preserved_scratch_ready(FIXED, result)
+                    # Re-establish fixture only inside the test; production is
+                    # fail-closed and has no scratch restoration retry.
+                    (scratch / "job").write_bytes(b"private test fixture")
+                    original = (src / "job").stat()
+                    os.utime(scratch / "job", ns=(original.st_atime_ns, original.st_mtime_ns))
                 self.assertEqual(a._data_receipt(scratch), digest)
                 self.assertEqual(events, [(src,recovery / "data"),(recovery / "data",scratch)])
             if attempt:
@@ -225,6 +282,20 @@ class TransactionTests(unittest.TestCase):
         self.assertTrue(attempt and receipt and scratch_data)
         self.assertEqual(copies, 2)
         self.assertTrue(result["scratch_restored"])
+
+    def test_preservation_real_copy_domain_separate_receipt_and_custody(self):
+        result, attempt, receipt, copies, scratch_data = self.run_case(preservation=True)
+        self.assertTrue(attempt and receipt and scratch_data)
+        self.assertEqual(copies, 2)
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["kind"], a.PRESERVATION_KIND)
+
+    def test_preservation_detects_same_container_restart_and_preserves_attempt(self):
+        result, attempt, receipt, copies, _ = self.run_case(preservation=True, epoch_drift=True)
+        self.assertIsNone(result)
+        self.assertTrue(attempt)
+        self.assertFalse(receipt)
+        self.assertEqual(copies, 1)
 
     def test_no_mutation_on_live_occupied_previous_intent_or_journal_failure(self):
         for flags in ({"live": True}, {"occupied": True}, {"existing_intent": True},

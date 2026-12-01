@@ -253,10 +253,13 @@ imports an image or restores real Stage data. It creates a protected backup
 and copies that backup into an independently provisioned empty scratch volume.
 There is no CLI, installer, service, permission or Host change in this source.
 
-A separately approved root operator must first establish exclusive Stage
-maintenance (including no competing operator/legacy runner/volume writer),
-confirm the exact current idle baseline and safely stop it, then provision the
-following fixed protected inputs. A future reviewed caller must verify the
+For the normal schema-v2 path, a separately approved root operator must first
+establish exclusive Stage maintenance (including no competing
+operator/legacy runner/volume writer), confirm the exact current idle baseline
+and safely stop it, then provision the following fixed protected inputs.
+For an already exited exact baseline where prior idle evidence is unavailable,
+use the **different stopped-data preservation intent and receipt** below;
+do not manufacture a normal v2 receipt or restart to establish historical idle. A future reviewed caller must verify the
 exact root-owned source tree and use isolated Python, loading the reviewed
 checkpoint module source rather than a bytecode cache. No issue-supplied
 paths, commands, volume names or authority; no new credentials.
@@ -311,13 +314,80 @@ Retain scratch data; an independently authorized operator must later handle
 its disposition. Bind the produced canonical receipt digest into the later
 root-protected rotation intent and repeat the independent artifact gate.
 
-The real Stage remains stopped. A separate approved operator would need to
-restart precisely the old image for the adapter's running/idle preflight.
+The real Stage remains stopped. For the normal schema-v2 path a separate
+approved operator would need to restart precisely the old image for the
+adapter's running/idle preflight.
 The subsequent stop must still reproduce the checkpoint digest (including
 root metadata); if the intervening restart/operation changes even supported
 tree metadata, the existing rotation refuses rather than silently
 regenerating the checkpoint. No actual Host preparation, root setup, live
 snapshot/restore, data receipt or acceptance is evidenced by this source.
+
+### Preservation of an already exited exact baseline (source-only exception)
+
+The observed HDA-08 Stage A is stopped; previous idle at its actual stop is
+**unknown**. Persisted history cannot establish vanished in-memory work.
+Restarting the original just to test health or idle is unsafe: the deployed A
+startup loads history and removes expired job artifacts before health.
+See [Control #75 evidence](https://github.com/yiwssx/rcat-deployment-control/issues/75#issuecomment-7287548050).
+No offline history inference, application restart, or v2 receipt can fix this.
+
+The minimal alternative reuses the exact same fixed-site checkpoint producer
+and FD-relative original → new protected backup → empty scratch restore proof,
+but with independently acknowledged unknown prior in-memory work. During
+separately approved exclusive maintenance, the local root operator must
+understand that only actual stopped persisted data can be saved and any prior
+in-memory work is unknown (not restored or declared idle). The **existing**
+checkpoint-intent file uses its normal schema-1 fields except kind
+`rcat.anyflip.stage.stopped_data_preservation_intent` and the single additional
+field `prior_work_acknowledgement` set exactly to
+`acknowledge-unknown-prior-in-memory-work-no-idle-claim`. This record cannot be
+sourced from arbitrary Issue text or inferred from an old health result.
+Require the same exact root-protected inputs, signed source pair, independent
+scratch identity, storage capacity and exclusive maintenance.
+
+In this mode the checkpoint producer refuses a baseline that is merely
+created, running, paused, restarting, dead or ambiguous. It observes and
+rechecks the exact exited container ID, nonzero StartedAt/FinishedAt strings,
+zero PID, no automatic restart policy and stop epoch throughout the copy and digest checks; even a restart/re-stop
+with the same container ID invalidates this observation. The original Stage
+volume is never written by the producer. The one-use checkpoint-attempt and
+receipt use different kinds. The **schema-1**
+`rcat.anyflip.stage.stopped_data_preservation` receipt is committed after
+the same triple equality and scratch restore proof; it adds canonical
+checkpoint intent/rotation input digests, `stopped_epoch`,
+`prior_idle_verified: false`, and `prior_in_memory_work: unknown`.
+It is not a schema-v2 rotation snapshot, does not claim recovery of previous
+in-memory work, and establishes no historical idle, health or deployment.
+The matching request, attempt, protected recovered data and retained
+unused scratch volume identity and exact restored bytes are validated by
+the adapter on preflight and at switch.
+
+A future separately reviewed trusted runner must carry the new protected
+preflight/operation/result facts (preserved-stopped, prior idle false, prior
+in-memory work unknown) rather than convert the receipt to v2. Its exact
+operation digest and fresh authenticated one-use approval must include these
+facts, binding the preservation receipt and specific signed candidate as well
+as the existing compatibility/exclusive maintenance policy. Actual local
+image import remains a separate missing prerequisite. For this mode the
+read-only preflight requires the exact same exited epoch and original data
+digest; it never calls the old application's idle endpoint. If everything
+passes, the approval/replay-consuming switch rechecks the exact same stopped
+baseline and data, then starts only the signed candidate, without restarting
+or stopping A first. Candidate identity, health and current idle remain
+required. Candidate startup may naturally change live data; the immutable
+protected pre-start backup and scratch are preserved independently. Failure
+does **not** autonomously restart the previous application or restore data:
+only a positively identified failed candidate may be stopped, provided
+protected context is unchanged; otherwise leave the attempt and state for
+explicit operator reconciliation. No automatic cleanup, retry, replay,
+slot recycling, or claim of recovered/delivered data from an unknown prior job.
+
+Existing v2 running/idle behavior, exact artifact verification, approved
+historical fixed-hook acceptance, all permission and target boundaries
+remain unchanged. These tests are synthetic and the modules are not yet
+installed or wired. Host checkpoint/import, actual exclusive maintenance,
+independent authenticated runner and acceptance remain separate gates.
 
 ### Protected candidate import preparation (source-only, no importer)
 
