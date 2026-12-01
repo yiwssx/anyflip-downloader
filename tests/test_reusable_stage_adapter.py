@@ -202,8 +202,9 @@ class RuntimeTests(unittest.TestCase):
 
     def test_exited_epoch_strictly_requires_stop_state_and_identity(self):
         details = {"Status": "exited", "Running": False, "Paused": False, "Restarting": False,
-                   "Dead": False, "StartedAt": EPOCH["started_at"], "FinishedAt": EPOCH["finished_at"]}
-        item = {"Id": ID, "State": details}
+                   "Dead": False, "Pid": 0, "StartedAt": EPOCH["started_at"], "FinishedAt": EPOCH["finished_at"]}
+        item = {"Id": ID, "State": details,
+                "HostConfig": {"RestartPolicy": {"Name": "no", "MaximumRetryCount": 0}}}
         def inspect(obj, stages=None):
             with patch.object(adapter, "_stage", side_effect=stages or [(ID, False),(ID, False)]), \
                     patch.object(adapter, "_docker", return_value=json.dumps([obj])):
@@ -211,11 +212,15 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(inspect(item), EPOCH)
         for changes in ({"Status": "created"}, {"Restarting": True}, {"Paused": True}, {"Dead": True},
                         {"StartedAt": "0001-01-01T00:00:00Z"}, {"FinishedAt": "bad"},
-                        {"FinishedAt": "2026-11-28T15:00:00Z"}, {"StartedAt": None}):
+                        {"FinishedAt": "2026-11-28T15:00:00Z"}, {"StartedAt": None}, {"Pid": 20}, {"Pid": False}):
             with self.subTest(changes=changes), self.assertRaises(adapter.RotationRefused):
                 inspect({**item, "State": {**details, **changes}})
         with self.assertRaises(adapter.RotationRefused):
             inspect({**item, "Id": "e"*64})
+        for policy in ({"Name": "always", "MaximumRetryCount": 0},
+                       {"Name": "no", "MaximumRetryCount": False}, {}):
+            with self.assertRaises(adapter.RotationRefused):
+                inspect({**item, "HostConfig": {"RestartPolicy": policy}})
         with self.assertRaises(adapter.RotationRefused):
             inspect(item, [(ID, False), (ID, True)])
 

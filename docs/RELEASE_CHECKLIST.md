@@ -348,8 +348,8 @@ scratch identity, storage capacity and exclusive maintenance.
 
 In this mode the checkpoint producer refuses a baseline that is merely
 created, running, paused, restarting, dead or ambiguous. It observes and
-rechecks the exact exited container ID, nonzero StartedAt/FinishedAt strings
-and stop epoch throughout the copy and digest checks; even a restart/re-stop
+rechecks the exact exited container ID, nonzero StartedAt/FinishedAt strings,
+zero PID, no automatic restart policy and stop epoch throughout the copy and digest checks; even a restart/re-stop
 with the same container ID invalidates this observation. The original Stage
 volume is never written by the producer. The one-use checkpoint-attempt and
 receipt use different kinds. The **schema-1**

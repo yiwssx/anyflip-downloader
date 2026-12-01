@@ -378,7 +378,11 @@ def _stop_marker(fixed, before):
     details = item.get("State", {})
     marker = {"container_id": item.get("Id"), "started_at": details.get("StartedAt"),
               "finished_at": details.get("FinishedAt")}
+    policy = item.get("HostConfig", {}).get("RestartPolicy", {})
     if (marker["container_id"] != state[0] or details.get("Status") != "exited"
+            or type(details.get("Pid")) is not int or details["Pid"] != 0
+            or policy.get("Name") != "no"
+            or type(policy.get("MaximumRetryCount")) is not int or policy["MaximumRetryCount"] != 0
             or any(details.get(name) is not False for name in
                    ("Running", "Paused", "Restarting", "Dead"))
             or not _valid_stop_marker(marker)
