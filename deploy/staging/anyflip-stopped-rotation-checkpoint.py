@@ -84,23 +84,7 @@ def _root_id(path):
 
 
 def _scratch(a, fixed, request):
-    rows = json.loads(a._docker(fixed, ["volume", "inspect", SCRATCH]))
-    if not isinstance(rows, list) or len(rows) != 1:
-        raise a.RotationRefused("separately provisioned scratch volume unavailable")
-    meta = rows[0]
-    path = Path(a._docker(fixed, ["info", "--format", "{{.DockerRootDir}}"])) / "volumes" / SCRATCH / "_data"
-    a._protected_dir(path.parent, private=True)
-    if (meta.get("Name") != SCRATCH or meta.get("Driver") != "local"
-            or meta.get("Options") not in (None, {}) or meta.get("Scope") != "local"
-            or meta.get("CreatedAt") != request["scratch_created_at"]
-            or meta.get("Mountpoint") != str(path)
-            or meta.get("Labels") != {"rcat.stage.scratch": SCRATCH_LABEL,
-                                      "rcat.stage.rotation_inputs_sha256": request["rotation_inputs_sha256"]}
-            or path != path.resolve(strict=True)
-            or a._docker(fixed, ["ps", "-aq", "--no-trunc", "--filter", "volume=" + SCRATCH])):
-        raise a.RotationRefused("unapproved or in-use scratch volume")
-    a._no_mount_below(path)
-    return path
+    return a._scratch_volume(fixed, request)
 
 
 def _distinct(*paths):

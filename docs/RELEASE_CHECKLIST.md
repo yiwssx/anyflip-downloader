@@ -359,7 +359,9 @@ checkpoint intent/rotation input digests, `stopped_epoch`,
 `prior_idle_verified: false`, and `prior_in_memory_work: unknown`.
 It is not a schema-v2 rotation snapshot, does not claim recovery of previous
 in-memory work, and establishes no historical idle, health or deployment.
-The matching request, attempt and recovered data are validated by the adapter.
+The matching request, attempt, protected recovered data and retained
+unused scratch volume identity and exact restored bytes are validated by
+the adapter on preflight and at switch.
 
 A future separately reviewed trusted runner must carry the new protected
 preflight/operation/result facts (preserved-stopped, prior idle false, prior

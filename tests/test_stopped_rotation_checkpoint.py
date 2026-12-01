@@ -193,6 +193,7 @@ class TransactionTests(unittest.TestCase):
             marker = stack.enter_context(patch.object(a, "_stop_marker", return_value=EPOCH))
             stack.enter_context(patch.object(a, "_volume", return_value=src))
             stack.enter_context(patch.object(c, "_scratch", return_value=scratch))
+            stack.enter_context(patch.object(a, "_scratch_volume", return_value=scratch))
             # CI user cannot provide real root ownership; retain actual empty check.
             def fresh(mod, path):
                 if any(path.iterdir()):
@@ -254,6 +255,21 @@ class TransactionTests(unittest.TestCase):
                         with self.assertRaises(a.RotationRefused):
                             a._backup(FIXED, None, intent, BEFORE)
                     journal_path.write_text(json.dumps(journal))
+                    a._preserved_scratch_ready(FIXED, result)
+                    with patch.object(a, "_scratch_volume", side_effect=a.RotationRefused("scratch missing")):
+                        with self.assertRaises(a.RotationRefused):
+                            a._preserved_scratch_ready(FIXED, result)
+                    with patch.object(a, "_scratch_volume", side_effect=[scratch, src]):
+                        with self.assertRaises(a.RotationRefused):
+                            a._preserved_scratch_ready(FIXED, result)
+                    (scratch / "job").write_bytes(b"corrupt after verified restoration")
+                    with self.assertRaises(a.RotationRefused):
+                        a._preserved_scratch_ready(FIXED, result)
+                    # Re-establish fixture only inside the test; production is
+                    # fail-closed and has no scratch restoration retry.
+                    (scratch / "job").write_bytes(b"private test fixture")
+                    original = (src / "job").stat()
+                    os.utime(scratch / "job", ns=(original.st_atime_ns, original.st_mtime_ns))
                 self.assertEqual(a._data_receipt(scratch), digest)
                 self.assertEqual(events, [(src,recovery / "data"),(recovery / "data",scratch)])
             if attempt:

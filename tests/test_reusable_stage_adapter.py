@@ -229,12 +229,14 @@ class RuntimeTests(unittest.TestCase):
                 patch.object(adapter, "_no_attempt"), \
                 patch.object(adapter, "_stage") as stage, patch.object(adapter, "_stop_marker", return_value=EPOCH) as marker, \
                 patch.object(adapter, "_unchanged_data") as data, patch.object(adapter, "_image"), \
+                patch.object(adapter, "_preserved_scratch_ready") as scratch, \
                 patch.object(adapter, "_volume"), patch.object(adapter, "_idle") as idle:
             result = adapter._preflight(HELPERS)
             self.assertEqual({key:result[key] for key in PRESERVATION_FACTS}, PRESERVATION_FACTS)
             self.assertEqual(result["operation"], PRESERVATION_OP)
             self.assertFalse(result["staging_execution_enabled"])
             data.assert_called_once_with(FIXED, [BEFORE], PRESERVATION_RECEIPT)
+            scratch.assert_called_once_with(FIXED, PRESERVATION_RECEIPT)
             stage.assert_not_called()
             idle.assert_not_called()
             marker.side_effect = [EPOCH, {**EPOCH, "finished_at": "2026-11-30T16:00:00Z"}]
@@ -253,7 +255,7 @@ class SwitchTests(unittest.TestCase):
     def run_case(self, *, ready_fail=False, context_drift=False, journal_error=False,
                  stop_error=False, data_changed=False, start_error=False,
                  health_error=False, changed_after_candidate=False, result_error=False,
-                 recover_start_error=False, preservation=False, epoch_change=False):
+                 recover_start_error=False, preservation=False, epoch_change=False, scratch_changed=False):
         events = []
         context = PRESERVATION_CONTEXT if preservation else CONTEXT
         op, receipt = context
@@ -269,6 +271,9 @@ class SwitchTests(unittest.TestCase):
             stack.enter_context(patch.object(adapter, "_image"))
             state = {"entry": BEFORE, "running": not preservation, "candidate_started": False}
             epoch = stack.enter_context(patch.object(adapter, "_stop_marker", return_value=EPOCH))
+            scratch = stack.enter_context(patch.object(adapter, "_preserved_scratch_ready"))
+            if scratch_changed:
+                scratch.side_effect = adapter.RotationRefused("scratch changed")
             if epoch_change:
                 epoch.side_effect = [EPOCH, EPOCH, {**EPOCH, "finished_at":"2026-11-30T16:00:00Z"}]
             def compose(fixed, action, entry):
@@ -358,14 +363,14 @@ class SwitchTests(unittest.TestCase):
 
     def test_preserved_stopped_switch_no_restart_or_previous_idle_claim(self):
         events,result,pending,recorded,state = self.run_case(preservation=True)
-        self.assertEqual(events, [("hash", BEFORE),("start", AFTER)])
+        self.assertEqual(events, [("hash", BEFORE),("hash", BEFORE),("start", AFTER)])
         self.assertTrue(pending and state["running"])
         self.assertEqual({k:recorded[k] for k in PRESERVATION_FACTS}, PRESERVATION_FACTS)
         self.assertEqual(recorded["status"], "stage_rotation_passed")
         self.assertEqual(result, recorded)
 
     def test_preservation_refuses_epoch_or_data_drift_before_candidate_activation(self):
-        for flags in ({"epoch_change": True}, {"data_changed": True}):
+        for flags in ({"epoch_change": True}, {"data_changed": True}, {"scratch_changed": True}):
             events,result,pending,recorded,state = self.run_case(preservation=True, **flags)
             self.assertEqual(events, [("hash", BEFORE)])
             self.assertFalse(state["running"])
@@ -377,7 +382,7 @@ class SwitchTests(unittest.TestCase):
         for flags in ({"start_error": True}, {"health_error": True}, {"health_error": True,"changed_after_candidate":True}):
             with self.subTest(flags=flags):
                 events,result,pending,recorded,state = self.run_case(preservation=True, **flags)
-                self.assertEqual(events, [("hash",BEFORE),("start",AFTER),("stop",AFTER)])
+                self.assertEqual(events, [("hash",BEFORE),("hash",BEFORE),("start",AFTER),("stop",AFTER)])
                 self.assertTrue(pending)
                 self.assertFalse(state["running"])
                 self.assertIsNone(result)

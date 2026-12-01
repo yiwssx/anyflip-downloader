@@ -34,6 +34,7 @@ PRESERVATION_INTENT_KIND = "rcat.anyflip.stage.stopped_data_preservation_intent"
 PRESERVATION_ACK = "acknowledge-unknown-prior-in-memory-work-no-idle-claim"
 PRESERVATION_ATTEMPT_KIND = "rcat.anyflip.stage.stopped_data_preservation_attempt"
 SCRATCH_VOLUME = "rcat-anyflip-stage-rotation-scratch"
+SCRATCH_LABEL = "rcat.anyflip.stage.rotation-snapshot-v2"
 STOP_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z\Z")
 CODE = Path(__file__).absolute().parents[2]
 LOCK_DIR = Path("/etc/rcat-staging")
@@ -553,6 +554,26 @@ def _volume(fixed):
     return path
 
 
+def _scratch_volume(fixed, request):
+    rows = json.loads(_docker(fixed, ["volume", "inspect", SCRATCH_VOLUME]))
+    if not isinstance(rows, list) or len(rows) != 1:
+        raise RotationRefused("separately provisioned scratch volume unavailable")
+    meta = rows[0]
+    path = Path(_docker(fixed, ["info", "--format", "{{.DockerRootDir}}"])) / "volumes" / SCRATCH_VOLUME / "_data"
+    _protected_dir(path.parent, private=True)
+    if (meta.get("Name") != SCRATCH_VOLUME or meta.get("Driver") != "local"
+            or meta.get("Options") not in (None, {}) or meta.get("Scope") != "local"
+            or meta.get("CreatedAt") != request["scratch_created_at"]
+            or meta.get("Mountpoint") != str(path)
+            or meta.get("Labels") != {"rcat.stage.scratch": SCRATCH_LABEL,
+                                      "rcat.stage.rotation_inputs_sha256": request["rotation_inputs_sha256"]}
+            or path != path.resolve(strict=True)
+            or _docker(fixed, ["ps", "-aq", "--no-trunc", "--filter", "volume=" + SCRATCH_VOLUME])):
+        raise RotationRefused("unapproved or in-use scratch volume")
+    _no_mount_below(path)
+    return path
+
+
 def _backup(fixed, snap, intent, before):
     _protected_dir(RECOVERY, private=True)
     receipt = _read(RECOVERY / "receipt.json")
@@ -608,6 +629,20 @@ def _backup(fixed, snap, intent, before):
     return receipt
 
 
+def _preserved_scratch_ready(fixed, receipt):
+    # Recheck through the fixed independently provisioned local scratch volume.
+    # Must never read a scratch tree mounted by any other container.
+    request = _read(SLOT / "checkpoint-intent.json")
+    if _digest(request) != receipt["checkpoint_intent_sha256"]:
+        raise RotationRefused("protected preservation scratch intent changed")
+    scratch = _scratch_volume(fixed, request)
+    identity = scratch.stat()
+    if (_data_receipt(scratch) != (receipt["data_sha256"], receipt["bytes"])
+            or _scratch_volume(fixed, request) != scratch
+            or (identity.st_dev, identity.st_ino) != (scratch.stat().st_dev, scratch.stat().st_ino)):
+        raise RotationRefused("protected scratch restoration changed")
+
+
 def _unchanged_data(fixed, allowed, receipt):
     # Must be called only on a stopped, uniquely identified volume mounter
     # (or none if Compose failed partway through recreation).
@@ -649,6 +684,7 @@ def _ready(helpers, context):
     op, receipt = context
     preservation = receipt.get("kind") == PRESERVATION_KIND
     if preservation:
+        _preserved_scratch_ready(fixed, receipt)
         _stopped_ready(fixed, op["from"], receipt)
     else:
         _stage(fixed, [op["from"]])
@@ -839,8 +875,9 @@ def _switch_locked(helpers, approval, replay):
         if _context(helpers) != context or _approval(op, approval, replay) != auth:
             raise RotationRefused("protected operation changed before activation")
         _image(fixed, op["to"], strict=True)
-        if preservation and _stop_marker(fixed, op["from"]) != previous["stopped_epoch"]:
-            raise RotationRefused("preserved baseline changed immediately before activation")
+        if preservation:
+            _preserved_scratch_ready(fixed, previous)
+            _stopped_ready(fixed, op["from"], previous)
         if _approval(op, approval, replay) != auth:
             raise RotationRefused("approval expired before activation")
         activation_attempted = True
