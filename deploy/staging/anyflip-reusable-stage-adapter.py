@@ -38,7 +38,8 @@ SCRATCH_LABEL = "rcat.anyflip.stage.rotation-snapshot-v2"
 STOP_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z\Z")
 CODE = Path(__file__).absolute().parents[2]
 LOCK_DIR = Path("/etc/rcat-staging")
-DOCKER_CONFIG = Path("/etc/rcat-stage-exec/docker-client")
+# POS owns the shared docker-client path; keep AnyFlip isolated.
+DOCKER_CONFIG = Path("/etc/rcat-stage-exec/anyflip-docker-client")
 MAX_ENTRIES = 100000
 DATA_LIMIT = 4 * 1024 ** 3
 
