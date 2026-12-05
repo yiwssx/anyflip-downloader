@@ -139,6 +139,10 @@ class AdmissionTests(unittest.TestCase):
                 adapter._compose(FIXED, "down", AFTER)
 
 
+    def test_docker_config_is_separate_from_pos(self):
+        self.assertEqual(adapter.DOCKER_CONFIG, Path("/etc/rcat-stage-exec/anyflip-docker-client"))
+        self.assertNotEqual(adapter.DOCKER_CONFIG, Path("/etc/rcat-stage-exec/docker-client"))
+
     def test_docker_argv_env_and_neutral_cwd_without_ambient_credentials(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "absent"
