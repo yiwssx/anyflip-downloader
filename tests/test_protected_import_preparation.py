@@ -169,7 +169,7 @@ class FreezeTests(unittest.TestCase):
 
 
 class TransactionTests(unittest.TestCase):
-    def run_case(self, defect=None):
+    def run_case(self, defect=None, load=False):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp)
             slot = root / "slot"
@@ -269,6 +269,20 @@ class TransactionTests(unittest.TestCase):
                     p._prepare(a, v)
                 signer.assert_called_once()
             docker.assert_not_called()
+            if load:
+                docker.reset_mock()
+                docker.side_effect = ["", "loaded"]
+                with patch.object(p, "_require_containerd"), patch.object(a, "_context", return_value=("fixed", "receipt")), patch.object(a, "_image") as check:
+                    result = p._load_prepared(a, ("fixed", None, v), a._digest(plan))
+                    self.assertEqual(result["status"], "loaded")
+                    self.assertTrue((prep / "load-result.json").exists())
+                    self.assertEqual(docker.call_args.args[1], ["image", "load", "--input", str(prep / FILENAME)])
+                    check.assert_called_once_with("fixed", entry, strict=True)
+                    with self.assertRaises(p.ImportRefused):
+                        p._load_prepared(a, ("fixed", None, v), a._digest(plan))
+
+    def test_import_prepared_exact_candidate_once(self):
+        self.run_case(load=True)
 
     def test_prepare_exact_candidate_without_docker_and_no_replay(self):
         self.run_case()

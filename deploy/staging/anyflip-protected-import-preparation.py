@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Prepare an exact signed Stage archive in private custody; NEVER load it.
+"""Prepare a signed Stage archive; explicitly import the already prepared candidate.
 
-No Docker, tag, container, service, permission, Production or execution
-authority. Actual import requires a separately approved, reviewed Host caller
-and daemon-isolation/identity evidence. No CLI.
+Preparation remains non-mutating. Import requires local root, exact protected
+plan digest, fixed Stage target and local daemon. No activation, container
+changes, Production, remote command input or CLI default action.
 """
 import hashlib
 import json
@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tarfile
 import types
 
@@ -389,5 +390,101 @@ def prepare_protected_candidate():
         return _prepare(a, verifier)
 
 
+def _load_prepared(a, helpers, expected_plan_digest):
+    fixed, _, verifier = helpers
+    state = _state(a, verifier)
+    intent, pair, artifact, request = state
+    context = a._context(helpers)
+    root = a.SLOT / "import-preparation"
+    a._protected_dir(root, private=True)
+    a._no_mount_below(root)
+    entry = pair["to"]
+    archive = root / entry["filename"]
+    plan = a._read(root / "plan.json")
+    expected = {
+        "schema_version": 1, "kind": "rcat.anyflip.stage.import_preparation",
+        "application": a.APP, "environment": "staging",
+        "request_sha256": a._digest(request), "rotation_inputs_sha256": a._digest(pair),
+        "candidate": entry, "bundle_digest": request["candidate_bundle_digest"],
+        "profile": "strict-ustar-docker-oci-rc117-compatible",
+        "expected_stage_tag": a._tag(entry), "oci_index_digest": entry["image_id"],
+        "linux_manifest_digest": plan.get("linux_manifest_digest"),
+        "linux_config_digest": plan.get("linux_config_digest"),
+        "docker_image_loaded": False, "host_image_import_verified": False,
+        "staging_execution_enabled": False, "production_execution_enabled": False,
+    }
+    if (plan != expected or type(plan["schema_version"]) is not int
+            or a._digest(plan) != expected_plan_digest
+            or any(not isinstance(plan[k], str) or not DIGEST.fullmatch(plan[k])
+                   for k in ("linux_manifest_digest", "linux_config_digest"))):
+        raise ImportRefused("prepared import identity differs")
+    attempt = root / "load-attempt.json"
+    result_path = root / "load-result.json"
+    if any(os.path.lexists(p) for p in (attempt, result_path)):
+        raise ImportRefused("prior import requires reconciliation")
+    if a._read(root / "attempt.json") != {
+            "schema_version": 1, "kind": "rcat.anyflip.stage.import_preparation_attempt",
+            "request_sha256": a._digest(request), "candidate": entry}:
+        raise ImportRefused("preparation journal mismatch")
+    if {p.name for p in root.iterdir()} != {
+            "attempt.json", "plan.json", archive.name, archive.name + ".attestation.jsonl"}:
+        raise ImportRefused("unexpected protected preparation directory contents")
+    size = _file(archive, entry["archive_digest"], LIMIT)
+    _require_containerd(a, fixed)
+    tag = a._tag(entry)
+    tags = a._docker(fixed, ["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"]).splitlines()
+    if tag in tags:
+        a._image(fixed, entry, strict=True)
+        return {"status": "already_loaded", "host_image_import_verified": True,
+                "production_execution_enabled": False}
+    if _state(a, verifier) != state or a._context(helpers) != context:
+        raise ImportRefused("protected Stage intent changed")
+    a._write_once(attempt, {"plan_sha256": expected_plan_digest, "candidate": entry})
+    a._docker(fixed, ["image", "load", "--input", str(archive)])
+    a._image(fixed, entry, strict=True)
+    if (_file(archive, entry["archive_digest"], LIMIT) != size
+            or _state(a, verifier) != state or a._context(helpers) != context):
+        raise ImportRefused("protected import state changed")
+    result = {"status": "loaded", "plan_sha256": expected_plan_digest,
+              "candidate": entry, "host_image_import_verified": True,
+              "production_execution_enabled": False}
+    a._write_once(result_path, result)
+    return result
+
+
+def _require_containerd(a, fixed):
+    sock = Path("/var/run/docker.sock").stat()
+    if not stat.S_ISSOCK(sock.st_mode) or sock.st_uid != 0:
+        raise ImportRefused("local Docker daemon identity unavailable")
+    info = json.loads(a._docker(fixed, ["info", "--format", "{{json .}}"]))
+    if (info.get("OSType") != "linux" or info.get("Architecture") not in ("x86_64", "amd64")
+            or ["driver-type", "io.containerd.snapshotter.v1"] not in (info.get("DriverStatus") or [])):
+        raise ImportRefused("expected local Linux containerd image store")
+
+
+def import_prepared_candidate(expected_plan_digest):
+    """Explicit local root action, never a default timer or approval creator."""
+    if not isinstance(expected_plan_digest, str) or not DIGEST.fullmatch(expected_plan_digest):
+        raise ImportRefused("exact locally approved preparation digest required")
+    a = _adapter()
+    helpers = a._helpers()
+    with a._rotation_lock():
+        return _load_prepared(a, helpers, expected_plan_digest)
+
+
 if __name__ == "__main__":
-    raise SystemExit("REFUSED: preparation library only; no CLI/import authority")
+    if (not sys.flags.isolated or not sys.dont_write_bytecode or os.geteuid() != 0
+            or len(sys.argv) != 3 or sys.argv[1] != "--import-prepared"):
+        raise SystemExit("REFUSED: explicit isolated root import only")
+    try:
+        source = Path(__file__).absolute()
+        for directory in source.parents:
+            st = directory.lstat()
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+                raise ImportRefused("untrusted import source ancestor")
+        st = source.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            raise ImportRefused("untrusted import source")
+        print(json.dumps(import_prepared_candidate(sys.argv[2]), sort_keys=True))
+    except Exception:
+        raise SystemExit("REFUSED: prepared Stage import failed; preserve journal") from None
