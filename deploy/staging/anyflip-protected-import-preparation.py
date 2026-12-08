@@ -360,7 +360,9 @@ def _prepare(a, verifier):
     profile = _profile(archive, entry)
     result = verifier.archive_verifier.verify_archive(
         archive, entry["source_commit"], entry["archive_digest"], entry["image_id"],
-        require_svelte_only=True, protected_offline_bundle=bundle)
+        require_svelte_only=True, protected_offline_bundle=bundle,
+        **({"expected_event": intent["publication_events"]["to"]}
+           if "publication_events" in intent else {}))
     if result != {"status": "signed_staging_archive_verified",
                   "source_commit": entry["source_commit"], "archive_digest": entry["archive_digest"],
                   "image_id": entry["image_id"], "production_execution_enabled": False,
