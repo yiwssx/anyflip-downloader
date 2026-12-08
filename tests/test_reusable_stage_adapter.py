@@ -474,6 +474,41 @@ class BoundedCustodyTests(unittest.TestCase):
         with self.assertRaises(adapter.RotationRefused):
             adapter._bounded_candidate(*(raw(x) for x in rows), machine, now + timedelta(days=2))
 
+    def test_native_archive_reverification_binds_bytes_bundle_and_push(self):
+        rows, machine, now, raw = self.fixture()
+        bundle_bytes = b"synthetic signed bundle fixture"
+        rows[5]["bundle_digest"] = adapter._bounded_hash(bundle_bytes)
+        candidate = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        with tempfile.TemporaryDirectory() as directory:
+            custody = Path(directory)
+            archive = custody / ("anyflip-web_" + candidate["version"] + "_linux_amd64.docker.tar")
+            archive.write_bytes(b"synthetic archive")
+            bundle = custody / "bundle.jsonl"
+            bundle.write_bytes(bundle_bytes)
+            (custody / "receipt.json").write_bytes(raw(rows[5]))
+            expected = {"status": "signed_staging_archive_verified",
+                        "source_commit": candidate["source_commit"],
+                        "archive_digest": candidate["archive_digest"],
+                        "image_id": candidate["image_id"],
+                        "production_execution_enabled": False, "docker_image_loaded": False}
+            verify = Mock(return_value=expected)
+            verifier = types.SimpleNamespace(archive_verifier=types.SimpleNamespace(verify_archive=verify))
+            with patch.object(adapter, "_protected_dir"), patch.object(adapter, "_protected_file"), \
+                 patch.object(adapter, "_bounded_raw", side_effect=lambda p, **kw: p.read_bytes()):
+                self.assertEqual(adapter._bounded_verified_archive(custody, candidate, verifier), expected)
+                verify.assert_called_once_with(archive, candidate["source_commit"],
+                    candidate["archive_digest"], candidate["image_id"],
+                    require_svelte_only=True, protected_offline_bundle=bundle, expected_event="push")
+                verify.reset_mock()
+                bundle.write_bytes(b"tampered")
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_verified_archive(custody, candidate, verifier)
+                verify.assert_not_called()
+                bundle.write_bytes(bundle_bytes)
+                verify.return_value = {**expected, "docker_image_loaded": True}
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_verified_archive(custody, candidate, verifier)
+
     def test_preflight_refuses_consumed_marker_before_host_or_docker(self):
         with patch.object(adapter, "_helpers", return_value=HELPERS), \
              patch.object(adapter, "_rotation_lock") as lock, \
