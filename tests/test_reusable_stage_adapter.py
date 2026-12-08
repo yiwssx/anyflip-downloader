@@ -509,6 +509,44 @@ class BoundedCustodyTests(unittest.TestCase):
                 with self.assertRaises(adapter.RotationRefused):
                     adapter._bounded_verified_archive(custody, candidate, verifier)
 
+    def test_pair_uses_old_signed_bytes_not_old_approval(self):
+        rows, machine, now, raw = self.fixture()
+        candidate = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        before = adapter.BOUNDED_BASELINE
+        with tempfile.TemporaryDirectory() as directory:
+            slot = Path(directory)
+            inputs = slot / "inputs"
+            inputs.mkdir()
+            archive = inputs / before["filename"]
+            archive.write_bytes(b"synthetic baseline archive")
+            bundle = inputs / (before["filename"] + ".attestation.jsonl")
+            bundle.write_bytes(b"synthetic baseline bundle")
+            (slot / "attempt.json").write_text("consumed old attempt")
+            expected = {"status": "signed_staging_archive_verified",
+                        "source_commit": before["source_commit"], "archive_digest": before["archive_digest"],
+                        "image_id": before["image_id"],
+                        "production_execution_enabled": False, "docker_image_loaded": False}
+            verify = Mock(return_value=expected)
+            verifier = types.SimpleNamespace(ARTIFACT_KEYS=set(before), ROTATION_KIND="rcat.anyflip.stage.rotation_inputs",
+                       _archive_entry=lambda x: x, _historical_baseline=lambda x: False,
+                       archive_verifier=types.SimpleNamespace(verify_archive=verify))
+            with patch.object(adapter, "SLOT", slot), patch.object(adapter, "_protected_dir"), \
+                 patch.object(adapter, "_protected_file"), \
+                 patch.object(adapter, "_bounded_raw", side_effect=lambda p, **kw: p.read_bytes()):
+                result = adapter._bounded_signed_pair(candidate, verifier)
+                self.assertEqual(result["rotation_inputs"]["from"], before)
+                self.assertEqual(result["rotation_inputs"]["to"]["source_commit"], candidate["source_commit"])
+                self.assertEqual(result["rotation_inputs_sha256"], adapter._digest(result["rotation_inputs"]))
+                self.assertEqual(result["publication_events"], {"from": "workflow_dispatch", "to": "push"})
+                verify.assert_called_once_with(archive, before["source_commit"], before["archive_digest"],
+                    before["image_id"], require_svelte_only=True, protected_offline_bundle=bundle,
+                    expected_event="workflow_dispatch")
+                verify.return_value = {**expected, "image_id": candidate["image_id"]}
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_signed_pair(candidate, verifier)
+            self.assertEqual((slot / "attempt.json").read_text(), "consumed old attempt")
+            self.assertEqual(set(p.name for p in slot.iterdir()), {"inputs", "attempt.json"})
+
     def test_preflight_refuses_consumed_marker_before_host_or_docker(self):
         with patch.object(adapter, "_helpers", return_value=HELPERS), \
              patch.object(adapter, "_rotation_lock") as lock, \
