@@ -1098,6 +1098,48 @@ def _bounded_verified_archive(custody, candidate, verifier):
     return result
 
 
+def _bounded_signed_pair(candidate, verifier):
+    """Read exact old signed bytes, never reuse its consumed authority or receipt.
+
+    The fixed historical slot is a read-only input location. No provisioning,
+    movement, deletion, import, or runtime permission is performed here.
+    """
+    _protected_dir(SLOT, private=True)
+    inputs = SLOT / "inputs"
+    _protected_dir(inputs, private=True)
+    before = dict(BOUNDED_BASELINE)
+    after = {"filename": "anyflip-web_" + candidate["version"] + "_linux_amd64.docker.tar",
+             "source_commit": candidate["source_commit"], "archive_digest": candidate["archive_digest"],
+             "image_id": candidate["image_id"]}
+    _bounded_require(all(before[k] != after[k] for k in verifier.ARTIFACT_KEYS)
+                     and verifier._archive_entry(before) == before
+                     and verifier._archive_entry(after) == after
+                     and not verifier._historical_baseline(after))
+    archive = inputs / before["filename"]
+    bundle = inputs / (before["filename"] + ".attestation.jsonl")
+    _protected_file(archive, 0o600)
+    st = archive.lstat()
+    _bounded_require(0 < st.st_size <= 1024 ** 3)
+    raw = _bounded_raw(bundle, limit=1024 ** 2)
+    result = verifier.archive_verifier.verify_archive(
+        archive, before["source_commit"], before["archive_digest"], before["image_id"],
+        require_svelte_only=True, protected_offline_bundle=bundle, expected_event="workflow_dispatch")
+    _bounded_require(result == {"status": "signed_staging_archive_verified",
+        "source_commit": before["source_commit"], "archive_digest": before["archive_digest"],
+        "image_id": before["image_id"], "production_execution_enabled": False,
+        "docker_image_loaded": False}
+        and result["production_execution_enabled"] is False and result["docker_image_loaded"] is False)
+    end = archive.lstat()
+    _bounded_require((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                     == (end.st_dev, end.st_ino, end.st_size, end.st_mtime_ns, end.st_ctime_ns)
+                     and _bounded_raw(bundle, limit=1024 ** 2) == raw)
+    pair = {"schema_version": 1, "kind": verifier.ROTATION_KIND, "application": APP,
+            "environment": "staging", "from": before, "to": after}
+    return {"rotation_inputs": pair, "rotation_inputs_sha256": _digest(pair),
+            "baseline_bundle_digest": _bounded_hash(raw),
+            "publication_events": {"from": "workflow_dispatch", "to": "push"}}
+
+
 def bounded_preflight():
     """Read-only native preflight for a future separate scheduled caller.
 
@@ -1128,6 +1170,7 @@ def bounded_preflight():
         _idle(fixed)
         _volume(fixed)
         _bounded_verified_archive(custody, candidate, verifier)
+        pair = _bounded_signed_pair(candidate, verifier)
         _idle(fixed)
         _bounded_require(_stage(fixed, [BOUNDED_BASELINE]) == stage
                          and not os.path.lexists(marker)
@@ -1137,7 +1180,7 @@ def bounded_preflight():
                                                 datetime.now(timezone.utc)) == candidate)
         return {"kind": "rcat.anyflip.stage.bounded_preflight.v1",
                 "status": "custody_and_current_idle_verified",
-                "candidate": candidate, "exclusive_maintenance_verified": False,
+                "candidate": candidate, "signed_pair": pair, "exclusive_maintenance_verified": False,
                 "artifact_bytes_verified": True, "staging_execution_enabled": False,
                 "production_execution_enabled": False}
 
