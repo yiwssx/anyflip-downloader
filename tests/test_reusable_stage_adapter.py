@@ -406,5 +406,86 @@ class SwitchTests(unittest.TestCase):
         self.assertIsNone(result)
 
 
+
+class BoundedCustodyTests(unittest.TestCase):
+    """Only synthetic objects and mocked read-only native checks; no Host."""
+    def fixture(self):
+        now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+        window = {"issued_at": "2026-12-08T00:00:00Z", "expires_at": "2026-12-09T00:00:00Z"}
+        parent = {"kind": "rcat.stage.l3.intake.v1", "enabled": True, "pending": {}, **window}
+        def raw(obj):
+            return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("ascii")
+        enrollment = {"baseline": adapter.BOUNDED_BASELINE["source_commit"],
+                      "bridge": "a" * 40, "version": "v0.2.0-rc.118",
+                      "anyflip_verifier": "/opt/reviewed/verify-attested-staging-archive.py"}
+        companion = {"kind": "rcat.stage.l3.bounded-pilot.v1",
+                     "intake_policy_digest": adapter._bounded_hash(raw(parent)),
+                     "pending": {"anyflip": enrollment}, **window}
+        machine = "b" * 32
+        policy = {"kind": "rcat.anyflip.stage.bounded-rotation.v1", "enabled": True,
+                  "machine_id": machine, "baseline": dict(adapter.BOUNDED_BASELINE),
+                  "bridge": enrollment["bridge"], "version": enrollment["version"],
+                  "authority_digest": adapter._bounded_hash(raw(companion)),
+                  "maintenance": adapter.MAINTENANCE, **window}
+        pin = {"source": "c" * 40, "run_id": 123, "artifact_id": 456, "event": "push",
+               "wrapper_digest": "sha256:" + "d" * 64, "subject_digest": "sha256:" + "e" * 64,
+               "image_id": "sha256:" + "f" * 64, "version": policy["version"],
+               "anyflip_verifier": enrollment["anyflip_verifier"]}
+        attempt = {"authority_digest": policy["authority_digest"], "source": pin["source"]}
+        resolved = {"kind": "rcat.stage.l3.bounded-custody.v1",
+                    "authority_digest": policy["authority_digest"], "pins": pin, "deployment_executed": False}
+        receipt = {"kind": "rcat.stage.l3.custody.v1", "target": "anyflip",
+                   "pins_digest": adapter._digest(pin), "source": pin["source"],
+                   "run_id": pin["run_id"], "artifact_id": pin["artifact_id"],
+                   "subject_digest": pin["subject_digest"], "bundle_digest": "sha256:" + "1" * 64,
+                   "deployment_executed": False}
+        return [policy, parent, companion, attempt, resolved, receipt], machine, now, raw
+
+    def test_exact_candidate_and_no_execution_authority(self):
+        rows, machine, now, raw = self.fixture()
+        result = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        self.assertEqual(result["source_commit"], rows[4]["pins"]["source"])
+        self.assertEqual(result["archive_digest"], rows[4]["pins"]["subject_digest"])
+        self.assertEqual(result["policy_digest"], adapter._bounded_hash(raw(rows[0])))
+        self.assertNotIn("github_comment_id", result)
+        self.assertNotIn("staging_execution_enabled", result)
+
+    def test_changed_policy_custody_replay_and_event_refuse(self):
+        changes = [(0, "enabled", False), (0, "machine_id", "e" * 32),
+                   (0, "baseline", {}), (0, "expires_at", "2026-12-10T00:00:00Z"),
+                   (0, "bridge", "9" * 40), (1, "enabled", False),
+                   (2, "pending", {}), (3, "source", "9" * 40),
+                   (4, "deployment_executed", True), (5, "pins_digest", "sha256:" + "0" * 64)]
+        for index, key, value in changes:
+            rows, machine, now, raw = self.fixture()
+            rows[index][key] = value
+            with self.subTest(index=index, key=key), self.assertRaises(adapter.RotationRefused):
+                adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        for key, value in (("event", "workflow_dispatch"), ("source", adapter.BOUNDED_BASELINE["source_commit"]),
+                           ("source", "a" * 40), ("run_id", True),
+                           ("subject_digest", adapter.BOUNDED_BASELINE["archive_digest"])):
+            rows, machine, now, raw = self.fixture()
+            rows[4]["pins"][key] = value
+            with self.subTest(pin=key), self.assertRaises(adapter.RotationRefused):
+                adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+
+    def test_expired_policy_refuses(self):
+        rows, machine, now, raw = self.fixture()
+        with self.assertRaises(adapter.RotationRefused):
+            adapter._bounded_candidate(*(raw(x) for x in rows), machine, now + timedelta(days=2))
+
+    def test_preflight_refuses_consumed_marker_before_host_or_docker(self):
+        with patch.object(adapter, "_helpers", return_value=HELPERS), \
+             patch.object(adapter, "_rotation_lock") as lock, \
+             patch.object(adapter, "_protected_dir"), \
+             patch.object(adapter.os.path, "lexists", return_value=True), \
+             patch.object(adapter, "_host") as host, patch.object(adapter, "_docker") as docker:
+            lock.return_value.__enter__.return_value = None
+            with self.assertRaises(adapter.RotationRefused):
+                adapter.bounded_preflight()
+            host.assert_not_called()
+            docker.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
