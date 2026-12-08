@@ -161,9 +161,9 @@ def _intent(pair_verifier):
     _protected_dir(SLOT, private=True)
     _protected_dir(SLOT / "inputs", private=True)
     intent = _read(SLOT / "intent.json")
-    if (set(intent) != {"schema_version", "kind", "application", "environment",
-                        "rotation_inputs_sha256", "backup_receipt_sha256",
-                        "compatibility", "maintenance"}
+    required = {"schema_version", "kind", "application", "environment",
+                "rotation_inputs_sha256", "backup_receipt_sha256", "compatibility", "maintenance"}
+    if (set(intent) not in (required, required | {"publication_events"})
             or type(intent["schema_version"]) is not int or intent["schema_version"] != 1
             or intent["kind"] != "rcat.anyflip.stage.rotation_intent"
             or intent["application"] != APP or intent["environment"] != "staging"
@@ -172,6 +172,11 @@ def _intent(pair_verifier):
                    or intent[k] == "sha256:" + "0" * 64
                    for k in ("rotation_inputs_sha256", "backup_receipt_sha256"))):
         raise RotationRefused("independent root compatibility/maintenance intent required")
+    if "publication_events" in intent:
+        events = intent["publication_events"]
+        if (type(events) is not dict or set(events) != {"from", "to"}
+                or any(x not in ("workflow_dispatch", "push") for x in events.values())):
+            raise RotationRefused("invalid protected publication event pins")
     pair = _read(SLOT / "inputs/rotation.json")
     if (_digest(pair) != intent["rotation_inputs_sha256"]
             or set(pair) != pair_verifier.ROOT_KEYS
@@ -210,7 +215,9 @@ def _verify_local_artifacts(verifier):
         raise RotationRefused("existing admission or transaction must be reconciled first")
     result = verifier.verify_rotation_inputs(SLOT / "inputs/rotation.json",
                                               intent["rotation_inputs_sha256"],
-                                              protected_offline=True)
+                                              protected_offline=True,
+                                              **({"expected_events": intent["publication_events"]}
+                                                 if "publication_events" in intent else {}))
     expected = {"status": "signed_stage_rotation_inputs_verified",
                 "application": APP, "environment": "staging",
                 "rotation_inputs_sha256": _digest(pair),
