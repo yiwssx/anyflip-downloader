@@ -547,6 +547,73 @@ class BoundedCustodyTests(unittest.TestCase):
             self.assertEqual((slot / "attempt.json").read_text(), "consumed old attempt")
             self.assertEqual(set(p.name for p in slot.iterdir()), {"inputs", "attempt.json"})
 
+    def cold_fixture(self):
+        rows, machine, now, raw = self.fixture()
+        rows[0].update(kind=adapter.BOUNDED_COLD_KIND, stopped_epoch=EPOCH,
+                       prior_work_acknowledgement=adapter.PRESERVATION_ACK)
+        return rows, machine, now, raw
+
+    def test_stopped_authority_is_domain_separated_and_never_claims_prior_idle(self):
+        rows, machine, now, raw = self.cold_fixture()
+        result = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        self.assertEqual(result["stopped_epoch"], EPOCH)
+        self.assertIs(result["prior_idle_verified"], False)
+        self.assertEqual(result["prior_in_memory_work"], "unknown")
+        for key, value in (("stopped_epoch", {}), ("prior_work_acknowledgement", "idle"),
+                           ("kind", "rcat.anyflip.stage.bounded-rotation.v1")):
+            rows, machine, now, raw = self.cold_fixture()
+            rows[0][key] = value
+            with self.subTest(key=key), self.assertRaises(adapter.RotationRefused):
+                adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+
+    def test_cold_snapshot_refuses_epoch_drift_without_idle_or_compose(self):
+        candidate = {"stopped_epoch": EPOCH}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(adapter, "_stop_marker", return_value=EPOCH) as stopped, \
+             patch.object(adapter, "_volume", return_value=Path(directory)), \
+             patch.object(adapter, "_no_mount_below") as mounts, \
+             patch.object(adapter, "_idle") as idle, patch.object(adapter, "_compose") as compose:
+            snapshot = adapter._bounded_cold_snapshot(HELPERS[0], candidate)
+            self.assertEqual(snapshot["stopped_epoch"], EPOCH)
+            self.assertIs(snapshot["exclusive_maintenance_verified"], False)
+            self.assertIs(snapshot["prior_idle_verified"], False)
+            mounts.assert_called_once_with(Path(directory))
+            stopped.side_effect = [EPOCH, {**EPOCH, "finished_at": "2026-11-30T16:00:00Z"}]
+            with self.assertRaises(adapter.RotationRefused):
+                adapter._bounded_cold_snapshot(HELPERS[0], candidate)
+            idle.assert_not_called()
+            compose.assert_not_called()
+
+    def test_fresh_generation_never_reuses_historical_slot_or_scratch(self):
+        rows, machine, now, raw = self.cold_fixture()
+        candidate = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        pair = {"from": adapter.BOUNDED_BASELINE, "to": {"source_commit": candidate["source_commit"]}}
+        signed = {"rotation_inputs": pair, "rotation_inputs_sha256": adapter._digest(pair)}
+        with tempfile.TemporaryDirectory() as directory, patch.object(adapter, "_protected_dir"), \
+             patch.object(adapter, "_docker", return_value=adapter.SCRATCH_VOLUME) as docker:
+            root = Path(directory)
+            old_slot, old_recovery = root / "old-slot", root / "old-recovery"
+            old_slot.mkdir()
+            old_recovery.mkdir()
+            (old_slot / "attempt.json").write_text("historical consumed slot")
+            with patch.object(adapter, "SLOT", old_slot), patch.object(adapter, "RECOVERY", old_recovery), \
+                 patch.object(adapter, "BOUNDED_POLICY", root / "policy.json"):
+                planned = adapter._bounded_generation(HELPERS[0], candidate, signed)
+                self.assertNotEqual(planned["slot"], str(old_slot))
+                self.assertNotEqual(planned["recovery"], str(old_recovery))
+                self.assertNotEqual(planned["scratch_volume"], adapter.SCRATCH_VOLUME)
+                self.assertFalse(planned["provisioned"])
+                self.assertFalse(planned["staging_execution_enabled"])
+                docker.return_value = planned["scratch_volume"]
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_generation(HELPERS[0], candidate, signed)
+                docker.return_value = adapter.SCRATCH_VOLUME
+                Path(planned["reservation"]).write_text("consumed")
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_generation(HELPERS[0], candidate, signed)
+                self.assertEqual((old_slot / "attempt.json").read_text(), "historical consumed slot")
+                self.assertEqual(list(old_recovery.iterdir()), [])
+
     def test_preflight_refuses_consumed_marker_before_host_or_docker(self):
         with patch.object(adapter, "_helpers", return_value=HELPERS), \
              patch.object(adapter, "_rotation_lock") as lock, \
