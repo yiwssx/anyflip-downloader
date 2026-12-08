@@ -105,6 +105,19 @@ class SignedDockerArchiveTests(unittest.TestCase):
             verifier._verified_bundle_identity(_json([{"verificationResult": evidence}]),
                                               self.path, SOURCE, digest)
         check()
+        # Legacy path stays manual-only; a caller must bind the push event.
+        cert["buildTrigger"] = "push"
+        with self.assertRaises(verifier.ArtifactRefused):
+            check()
+        verifier._verified_bundle_identity(_json([{"verificationResult": evidence}]),
+            self.path, SOURCE, digest, expected_event="push")
+        with self.assertRaises(verifier.ArtifactRefused):
+            verifier._verified_bundle_identity(_json([{"verificationResult": evidence}]),
+                self.path, SOURCE, digest, expected_event="pull_request")
+        cert["buildTrigger"] = "workflow_dispatch"
+        with self.assertRaises(verifier.ArtifactRefused):
+            verifier._verified_bundle_identity(_json([{"verificationResult": evidence}]),
+                self.path, SOURCE, digest, expected_event="push")
         for k in cert:
             original = cert[k]
             cert[k] = "wrong"
@@ -133,6 +146,17 @@ class SignedDockerArchiveTests(unittest.TestCase):
         self.assertNotEqual(frozen, self.path)
         self.assertEqual((frozen.name, sha, digest, actual_bundle),
                          (self.path.name, SOURCE, archive_digest, bundle))
+
+    @patch.object(verifier, "_verify_protected_offline_attestation")
+    def test_push_requires_explicit_offline_provenance(self, bundle_verify):
+        digest, image = create_archive(self.path)
+        with self.assertRaises(verifier.ArtifactRefused):
+            verifier.verify_archive(self.path, SOURCE, digest, image, expected_event="push")
+        bundle = self.path.with_name("bundle.jsonl")
+        with patch.object(verifier, "_trusted_temp", return_value=str(self.path.parent)):
+            verifier.verify_archive(self.path, SOURCE, digest, image,
+                                    protected_offline_bundle=bundle, expected_event="push")
+        self.assertEqual(bundle_verify.call_args.kwargs, {"expected_event": "push"})
 
     @patch.object(verifier, "_verify_attestation")
     def test_genuine_oci_shape_binds_archive_index_id_source_and_tag(self, verify):
