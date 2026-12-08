@@ -947,6 +947,7 @@ L3_PARENT = Path("/etc/rcat-stage-exec/l3-intake.json")
 L3_COMPANION = L3_PARENT.with_name("l3-discovery-window.json")
 L3_ROOT = Path("/var/lib/rcat-stage-intake")
 BOUNDED_PREFIX = "anyflip-bounded-" + BOUNDED_BASELINE["source_commit"]
+BOUNDED_COLD_KIND = "rcat.anyflip.stage.bounded-stopped-rotation.v2"
 
 
 def _bounded_require(condition):
@@ -969,7 +970,8 @@ def _bounded_raw(path, *, mode=0o600, limit=16384):
     with os.fdopen(fd, "rb") as stream:
         st = os.fstat(stream.fileno())
         _bounded_require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1
-                         and stat.S_IMODE(st.st_mode) == mode and 0 < st.st_size <= limit)
+                         and stat.S_IMODE(st.st_mode) in (mode if isinstance(mode, tuple) else (mode,))
+                         and 0 < st.st_size <= limit)
         raw = stream.read(limit + 1)
         after = os.fstat(stream.fileno())
         _bounded_require(len(raw) == st.st_size and
@@ -1000,7 +1002,13 @@ def _bounded_candidate(policy_raw, parent_raw, companion_raw, attempt_raw, resol
         policy_raw, parent_raw, companion_raw, attempt_raw, resolved_raw, receipt_raw))
     keys = {"kind", "enabled", "machine_id", "baseline", "bridge", "version",
             "authority_digest", "issued_at", "expires_at", "maintenance"}
-    _bounded_require(set(p) == keys and p["kind"] == "rcat.anyflip.stage.bounded-rotation.v1"
+    cold = p.get("kind") == BOUNDED_COLD_KIND
+    if cold:
+        keys |= {"stopped_epoch", "prior_work_acknowledgement"}
+        _bounded_require(_valid_stop_marker(p.get("stopped_epoch"))
+                         and p.get("prior_work_acknowledgement") == PRESERVATION_ACK)
+    _bounded_require(set(p) == keys and p["kind"] in (
+                         "rcat.anyflip.stage.bounded-rotation.v1", BOUNDED_COLD_KIND)
                      and p["enabled"] is True and p["machine_id"] == machine_id
                      and type(machine_id) is str and re.fullmatch(r"[0-9a-f]{32}", machine_id)
                      and machine_id != "0" * 32 and p["baseline"] == BOUNDED_BASELINE
@@ -1064,7 +1072,9 @@ def _bounded_candidate(policy_raw, parent_raw, companion_raw, attempt_raw, resol
                      and type(receipt["run_id"]) is int and type(receipt["artifact_id"]) is int
                      and type(receipt["bundle_digest"]) is str and DIGEST.fullmatch(receipt["bundle_digest"])
                      and receipt["bundle_digest"] != "sha256:" + "0" * 64)
-    return {"policy_digest": _bounded_hash(policy_raw), "authority_digest": p["authority_digest"],
+    cold_facts = ({"stopped_epoch": p["stopped_epoch"], "prior_idle_verified": False,
+                   "prior_in_memory_work": "unknown"} if cold else {})
+    return {**cold_facts, "policy_digest": _bounded_hash(policy_raw), "authority_digest": p["authority_digest"],
             "pins_digest": _digest(pin), "source_commit": pin["source"],
             "archive_digest": pin["subject_digest"], "image_id": pin["image_id"],
             "version": pin["version"], "bundle_digest": receipt["bundle_digest"]}
@@ -1140,12 +1150,65 @@ def _bounded_signed_pair(candidate, verifier):
             "publication_events": {"from": "workflow_dispatch", "to": "push"}}
 
 
+def _bounded_cold_snapshot(fixed, candidate):
+    """Observe the exact stopped container and Docker volume boundary.
+
+    No worker/idle claim and no data-tree traversal here. Docker inventory and
+    local mount topology cannot rule out every privileged host-side writer.
+    """
+    expected = candidate.get("stopped_epoch")
+    _bounded_require(_valid_stop_marker(expected))
+    _bounded_require(_stop_marker(fixed, BOUNDED_BASELINE) == expected)
+    source = _volume(fixed)
+    _no_mount_below(source)
+    st = source.lstat()
+    _bounded_require(stat.S_ISDIR(st.st_mode))
+    _bounded_require(_stop_marker(fixed, BOUNDED_BASELINE) == expected
+                     and _volume(fixed) == source)
+    end = source.lstat()
+    _bounded_require((st.st_dev, st.st_ino) == (end.st_dev, end.st_ino))
+    return {"stopped_epoch": expected, "source_volume": str(source),
+            "source_device": st.st_dev, "source_inode": st.st_ino,
+            "prior_idle_verified": False, "prior_in_memory_work": "unknown",
+            "docker_volume_boundary_observed": True, "exclusive_maintenance_verified": False}
+
+
+def _bounded_generation(fixed, candidate, pair):
+    """Plan a new candidate-bound generation without provisioning anything.
+
+    The fixed baseline marker is shared by ALL candidate generations, so a
+    future transaction cannot reset the one-use limit by changing candidate.
+    Historical manual slot/recovery/scratch paths are never selected here.
+    """
+    source = candidate["source_commit"]
+    _bounded_require(type(source) is str and re.fullmatch(r"[0-9a-f]{40}", source)
+                     and source not in ("0" * 40, BOUNDED_BASELINE["source_commit"]))
+    _bounded_require(pair["rotation_inputs"]["from"] == BOUNDED_BASELINE
+                     and pair["rotation_inputs"]["to"]["source_commit"] == source
+                     and pair["rotation_inputs_sha256"] == _digest(pair["rotation_inputs"]))
+    name = BOUNDED_PREFIX + "-" + source
+    slot, recovery = SLOT.parent / name, RECOVERY.parent / name
+    scratch = "rcat-anyflip-stage-bounded-" + source
+    marker = BOUNDED_POLICY.with_name(BOUNDED_PREFIX + ".native-attempt.json")
+    for parent in (slot.parent, recovery.parent):
+        _protected_dir(parent)
+    _bounded_require(slot != SLOT and recovery != RECOVERY and scratch != SCRATCH_VOLUME
+                     and not any(os.path.lexists(p) for p in (slot, recovery, marker)))
+    names = _docker(fixed, ["volume", "ls", "--format", "{{.Name}}"]).splitlines()
+    _bounded_require(len(names) == len(set(names)) and scratch not in names)
+    return {"slot": str(slot), "recovery": str(recovery), "scratch_volume": scratch,
+            "reservation": str(marker), "rotation_inputs_sha256": pair["rotation_inputs_sha256"],
+            "stopped_epoch": candidate["stopped_epoch"], "provisioned": False,
+            "checkpoint_executed": False, "staging_execution_enabled": False}
+
+
 def bounded_preflight():
     """Read-only native preflight for a future separate scheduled caller.
 
     Never creates a slot, consumes authority, imports, stops or starts Stage.
-    Idle now is not a maintenance fence; the future transaction must prove
-    exclusive maintenance continuously before checkpoint or activation.
+    The stopped-policy path never calls live idle or restarts the baseline.
+    It proves only stopped identity, signed bytes and fresh-generation planning;
+    exclusive host-writer exclusion remains a separate execution prerequisite.
     """
     fixed, _, verifier = _helpers()
     with _rotation_lock():
@@ -1154,7 +1217,7 @@ def bounded_preflight():
         _protected_dir(L3_ROOT, private=True)
         marker = BOUNDED_POLICY.with_name(BOUNDED_PREFIX + ".native-attempt.json")
         _bounded_require(not os.path.lexists(marker))
-        machine = _bounded_raw(Path("/etc/machine-id"), mode=0o444, limit=64).decode("ascii").strip()
+        machine = _bounded_raw(Path("/etc/machine-id"), mode=(0o444, 0o644), limit=64).decode("ascii").strip()
         paths = (BOUNDED_POLICY, L3_PARENT, L3_COMPANION, L3_ROOT / (BOUNDED_PREFIX + ".attempt"),
                  L3_ROOT / (BOUNDED_PREFIX + ".resolved.json"))
         raws = tuple(_bounded_raw(path) for path in paths)
@@ -1166,20 +1229,32 @@ def bounded_preflight():
         candidate = _bounded_candidate(*raws, receipt_raw, machine, datetime.now(timezone.utc))
         _host(fixed)
         _image(fixed, BOUNDED_BASELINE, strict=True)
-        stage = _stage(fixed, [BOUNDED_BASELINE])
-        _idle(fixed)
-        _volume(fixed)
+        cold = "stopped_epoch" in candidate
+        if cold:
+            snapshot = _bounded_cold_snapshot(fixed, candidate)
+        else:
+            stage = _stage(fixed, [BOUNDED_BASELINE])
+            _idle(fixed)
+            _volume(fixed)
         _bounded_verified_archive(custody, candidate, verifier)
         pair = _bounded_signed_pair(candidate, verifier)
-        _idle(fixed)
-        _bounded_require(_stage(fixed, [BOUNDED_BASELINE]) == stage
-                         and not os.path.lexists(marker)
+        if cold:
+            generation = _bounded_generation(fixed, candidate, pair)
+            _bounded_require(_bounded_cold_snapshot(fixed, candidate) == snapshot
+                             and _bounded_generation(fixed, candidate, pair) == generation)
+        else:
+            _idle(fixed)
+            _bounded_require(_stage(fixed, [BOUNDED_BASELINE]) == stage)
+        _bounded_require(not os.path.lexists(marker)
                          and tuple(_bounded_raw(path) for path in paths) == raws
                          and _bounded_raw(receipt) == receipt_raw
                          and _bounded_candidate(*raws, receipt_raw, machine,
                                                 datetime.now(timezone.utc)) == candidate)
-        return {"kind": "rcat.anyflip.stage.bounded_preflight.v1",
-                "status": "custody_and_current_idle_verified",
+        cold_facts = ({"stopped_snapshot": snapshot, "fresh_generation": generation,
+                       "prior_idle_verified": False, "prior_in_memory_work": "unknown"} if cold else {})
+        return {**cold_facts, "kind": "rcat.anyflip.stage.bounded_preflight.v1",
+                "status": ("custody_and_stopped_baseline_verified" if cold else
+                           "custody_and_current_idle_verified"),
                 "candidate": candidate, "signed_pair": pair, "exclusive_maintenance_verified": False,
                 "artifact_bytes_verified": True, "staging_execution_enabled": False,
                 "production_execution_enabled": False}
