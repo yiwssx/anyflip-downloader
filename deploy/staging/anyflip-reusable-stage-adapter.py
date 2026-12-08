@@ -1060,12 +1060,42 @@ def _bounded_candidate(policy_raw, parent_raw, companion_raw, attempt_raw, resol
                                      "run_id": pin["run_id"], "artifact_id": pin["artifact_id"],
                                      "subject_digest": pin["subject_digest"],
                                      "bundle_digest": receipt["bundle_digest"], "deployment_executed": False}
+                     and receipt["deployment_executed"] is False
+                     and type(receipt["run_id"]) is int and type(receipt["artifact_id"]) is int
                      and type(receipt["bundle_digest"]) is str and DIGEST.fullmatch(receipt["bundle_digest"])
                      and receipt["bundle_digest"] != "sha256:" + "0" * 64)
     return {"policy_digest": _bounded_hash(policy_raw), "authority_digest": p["authority_digest"],
             "pins_digest": _digest(pin), "source_commit": pin["source"],
             "archive_digest": pin["subject_digest"], "image_id": pin["image_id"],
             "version": pin["version"], "bundle_digest": receipt["bundle_digest"]}
+
+
+def _bounded_verified_archive(custody, candidate, verifier):
+    # Existing L3 custody is immutable/root-protected; the existing native
+    # verifier freezes the archive bytes and checks GitHub's signed subject,
+    # push certificate identity, OCI graph and exact image ID again.
+    _protected_dir(custody, private=True)
+    name = "anyflip-web_" + candidate["version"] + "_linux_amd64.docker.tar"
+    archive, bundle = custody / name, custody / "bundle.jsonl"
+    _bounded_require({p.name for p in custody.iterdir()} == {name, "bundle.jsonl", "receipt.json"})
+    _protected_file(archive, 0o600)
+    before = archive.lstat()
+    _bounded_require(0 < before.st_size <= 1024 ** 3)
+    bundle_raw = _bounded_raw(bundle, limit=1024 ** 2)
+    _bounded_require(_bounded_hash(bundle_raw) == candidate["bundle_digest"])
+    result = verifier.archive_verifier.verify_archive(
+        archive, candidate["source_commit"], candidate["archive_digest"], candidate["image_id"],
+        require_svelte_only=True, protected_offline_bundle=bundle, expected_event="push")
+    _bounded_require(result == {"status": "signed_staging_archive_verified",
+        "source_commit": candidate["source_commit"], "archive_digest": candidate["archive_digest"],
+        "image_id": candidate["image_id"], "production_execution_enabled": False,
+        "docker_image_loaded": False}
+        and result["production_execution_enabled"] is False and result["docker_image_loaded"] is False)
+    after = archive.lstat()
+    _bounded_require((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                     == (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                     and _bounded_raw(bundle, limit=1024 ** 2) == bundle_raw)
+    return result
 
 
 def bounded_preflight():
@@ -1075,7 +1105,7 @@ def bounded_preflight():
     Idle now is not a maintenance fence; the future transaction must prove
     exclusive maintenance continuously before checkpoint or activation.
     """
-    fixed, _, _ = _helpers()
+    fixed, _, verifier = _helpers()
     with _rotation_lock():
         _protected_dir(BOUNDED_POLICY.parent, private=True)
         _protected_dir(L3_PARENT.parent, private=True)
@@ -1092,13 +1122,13 @@ def bounded_preflight():
         receipt = custody / "receipt.json"
         receipt_raw = _bounded_raw(receipt)
         candidate = _bounded_candidate(*raws, receipt_raw, machine, datetime.now(timezone.utc))
-        # Protected L3 receipt only: actual archive/bundle must be frozen and
-        # signature-verified again in native admission before using them.
         _host(fixed)
         _image(fixed, BOUNDED_BASELINE, strict=True)
         stage = _stage(fixed, [BOUNDED_BASELINE])
         _idle(fixed)
         _volume(fixed)
+        _bounded_verified_archive(custody, candidate, verifier)
+        _idle(fixed)
         _bounded_require(_stage(fixed, [BOUNDED_BASELINE]) == stage
                          and not os.path.lexists(marker)
                          and tuple(_bounded_raw(path) for path in paths) == raws
@@ -1108,7 +1138,7 @@ def bounded_preflight():
         return {"kind": "rcat.anyflip.stage.bounded_preflight.v1",
                 "status": "custody_and_current_idle_verified",
                 "candidate": candidate, "exclusive_maintenance_verified": False,
-                "artifact_bytes_verified": False, "staging_execution_enabled": False,
+                "artifact_bytes_verified": True, "staging_execution_enabled": False,
                 "production_execution_enabled": False}
 
 
