@@ -87,7 +87,7 @@
 
 /* Component-level brand treatments; no inline styles or remote fonts/assets. */
 .rcat-hero {
-  background: linear-gradient(125deg, #0c522d 0%, #137b41 64%, #25934d 100%);
+  background: linear-gradient(125deg, #0c522d 0%, #116538 64%, #126e42 100%);
   border-bottom: 4px solid #f9d84c;
   color: #ffffff;
   box-shadow: 0 16px 36px rgb(14 94 49 / 12%);
