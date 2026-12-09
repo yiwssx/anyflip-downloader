@@ -169,7 +169,7 @@ class FreezeTests(unittest.TestCase):
 
 
 class TransactionTests(unittest.TestCase):
-    def run_case(self, defect=None, load=False):
+    def run_case(self, defect=None, load=False, push=False):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp)
             slot = root / "slot"
@@ -187,6 +187,8 @@ class TransactionTests(unittest.TestCase):
             pair = {"schema_version": 1, "kind": v.ROTATION_KIND, "application": a.APP,
                     "environment": "staging", "from": before, "to": entry}
             intent = {"synthetic": "already verified final rotation intent"}
+            if push:
+                intent["publication_events"]={"from":"workflow_dispatch","to":"push"}
             receipt = a._receipt_for(intent, pair)
             req = {"schema_version": 1, "kind": "rcat.anyflip.stage.import_preparation_intent",
                    "application": a.APP, "environment": "staging", "rotation_inputs_sha256": a._digest(pair),
@@ -236,6 +238,7 @@ class TransactionTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), archive.read_bytes())
                 self.assertEqual(kwargs["protected_offline_bundle"], prep / bundle.name)
                 self.assertTrue(kwargs["require_svelte_only"])
+                self.assertEqual(kwargs.get("expected_event"),"push" if push else None)
                 if defect == "attestation":
                     return {}
                 if defect == "tamper":
@@ -283,6 +286,9 @@ class TransactionTests(unittest.TestCase):
 
     def test_import_prepared_exact_candidate_once(self):
         self.run_case(load=True)
+
+    def test_prepare_exact_push_candidate_preserves_provenance_event(self):
+        self.run_case(push=True,load=True)
 
     def test_prepare_exact_candidate_without_docker_and_no_replay(self):
         self.run_case()

@@ -160,6 +160,27 @@ class RotationInputsReadOnlyTests(unittest.TestCase):
                     "production_execution_enabled"):
             self.assertIs(result[key], False)
 
+    def test_explicit_events_require_protected_offline_and_match_each_side(self):
+        digest = self.save()
+        events = {"from": "workflow_dispatch", "to": "push"}
+        with self.assertRaises(pair.VersionPairRefused):
+            pair.verify_rotation_inputs(self.manifest, digest, expected_events=events)
+        for side in ("from", "to"):
+            bundle = self.base / (self.request[side]["filename"] + ".attestation.jsonl")
+            bundle.write_bytes(b"fixture")
+            bundle.chmod(0o600)
+        def verify(path, source, archive, image, **kwargs):
+            return self.fake_verifier(path, source, archive, image,
+                                      require_svelte_only=kwargs["require_svelte_only"])
+        # Use a disposable local fixture, never a Host grant or real signature.
+        with patch.object(pair.os, "geteuid", return_value=0), \
+             patch.object(pair, "_private_input"), \
+             patch.object(pair.archive_verifier, "verify_archive", side_effect=verify) as fn:
+            pair._verify_rotation_inputs_in_root(self.base, self.manifest.name, digest,
+                protected_offline=True, expected_events=events)
+        self.assertEqual([x.kwargs["expected_event"] for x in fn.call_args_list],
+                         ["workflow_dispatch", "push"])
+
     def test_exact_historical_ab_can_only_be_starting_point(self):
         historical = json.loads(pair.HISTORICAL_PAIR.read_text())
         self.request["from"] = historical["from"]

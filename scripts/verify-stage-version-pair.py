@@ -164,7 +164,7 @@ def _historical_baseline(entry):
     return entry == pair["from"] or entry == pair["to"]
 
 
-def verify_rotation_inputs(manifest_path, expected_sha256, *, protected_offline=False):
+def verify_rotation_inputs(manifest_path, expected_sha256, *, protected_offline=False, expected_events=None):
     """Read-only artifact facts for future protected admission, NEVER deployment.
 
     Expected digest must originate outside this input (e.g. approved plan
@@ -192,13 +192,20 @@ def verify_rotation_inputs(manifest_path, expected_sha256, *, protected_offline=
             raise VersionPairRefused("rotation input directory identity unavailable")
         if type(protected_offline) is not bool or (protected_offline and os.geteuid() != 0):
             raise VersionPairRefused("protected offline verification requires root admission")
+        if expected_events is not None:
+            if (not protected_offline or type(expected_events) is not dict
+                    or set(expected_events) != {"from", "to"}
+                    or any(x not in ("workflow_dispatch", "push") for x in expected_events.values())):
+                raise VersionPairRefused("explicit publication events require protected offline verification")
+            expected_events = dict(expected_events)
         return _verify_rotation_inputs_in_root(
-            anchored, manifest_path.name, expected_sha256, protected_offline=protected_offline)
+            anchored, manifest_path.name, expected_sha256, protected_offline=protected_offline,
+            **({"expected_events": expected_events} if expected_events is not None else {}))
     finally:
         os.close(root_fd)
 
 
-def _verify_rotation_inputs_in_root(root, manifest_name, expected_sha256, *, protected_offline=False):
+def _verify_rotation_inputs_in_root(root, manifest_name, expected_sha256, *, protected_offline=False, expected_events=None):
     manifest_path = root / manifest_name
     _private_input(manifest_path)
     pair = _bounded_json(manifest_path)
@@ -223,10 +230,14 @@ def _verify_rotation_inputs_in_root(root, manifest_name, expected_sha256, *, pro
     if _historical_baseline(after):
         raise VersionPairRefused("historical A/B is not a new Svelte rotation target")
 
-    for entry, strict in ((before, not from_is_historical), (after, True)):
+    if from_is_historical and expected_events is not None and expected_events["from"] != "workflow_dispatch":
+        raise VersionPairRefused("historical baseline requires original manual provenance")
+    for side, entry, strict in (("from", before, not from_is_historical), ("to", after, True)):
         kwargs = {"require_svelte_only": strict}
         if protected_offline:
             kwargs["protected_offline_bundle"] = root / (entry["filename"] + ".attestation.jsonl")
+            if expected_events is not None:
+                kwargs["expected_event"] = expected_events[side]
         result = archive_verifier.verify_archive(
             root / entry["filename"], entry["source_commit"],
             entry["archive_digest"], entry["image_id"],

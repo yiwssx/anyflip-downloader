@@ -188,7 +188,7 @@ def _trusted_temp():
     return str(tmp)
 
 
-def _verify_protected_offline_attestation(path, sha, digest, bundle):
+def _verify_protected_offline_attestation(path, sha, digest, bundle, *, expected_event="workflow_dispatch"):
     """Root-admission-only local bundle verification with official default TUF trust.
 
     May require network access to official Sigstore trust metadata; fail closed.
@@ -230,13 +230,15 @@ def _verify_protected_offline_attestation(path, sha, digest, bundle):
             raw_result = subprocess.run(
                 args, check=True, env=env, shell=False, cwd="/", stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120).stdout
-            _verified_bundle_identity(raw_result, path, sha, digest)
+            _verified_bundle_identity(raw_result, path, sha, digest, expected_event=expected_event)
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired,
                 ValueError, KeyError, TypeError, AttributeError):
             raise ArtifactRefused("trusted offline Stage provenance not verified") from None
 
 
-def _verified_bundle_identity(raw_result, path, sha, digest):
+def _verified_bundle_identity(raw_result, path, sha, digest, *, expected_event="workflow_dispatch"):
+    if expected_event not in ("workflow_dispatch", "push"):
+        raise ArtifactRefused("unapproved Stage publication event")
     if len(raw_result) > 4 * 1024 * 1024:
         raise ArtifactRefused("offline attestation result oversized")
     result = json.loads(raw_result)
@@ -256,7 +258,7 @@ def _verified_bundle_identity(raw_result, path, sha, digest):
         "buildConfigURI": trusted_uri, "buildConfigDigest": sha,
         "issuer": "https://token.actions.githubusercontent.com",
         "runnerEnvironment": "github-hosted",
-        "buildTrigger": "workflow_dispatch",
+        "buildTrigger": expected_event,
     }
     statement = verified["statement"]
     if (any(certificate.get(key) != value for key, value in expected.items())
@@ -268,7 +270,11 @@ def _verified_bundle_identity(raw_result, path, sha, digest):
         raise ArtifactRefused("verified offline certificate/subject identity mismatch")
 
 def verify_archive(path, sha, expected_archive_digest, expected_image_id, *,
-                   require_svelte_only=False, protected_offline_bundle=None):
+                   require_svelte_only=False, protected_offline_bundle=None,
+                   expected_event="workflow_dispatch"):
+    if (expected_event not in ("workflow_dispatch", "push")
+            or (expected_event == "push" and protected_offline_bundle is None)):
+        raise ArtifactRefused("push provenance requires an explicit protected offline bundle")
     if (not isinstance(sha, str) or not SHA.fullmatch(sha)
             or not isinstance(expected_archive_digest, str)
             or not DIGEST.fullmatch(expected_archive_digest)
@@ -301,7 +307,8 @@ def verify_archive(path, sha, expected_archive_digest, expected_image_id, *,
             _verify_attestation(frozen, sha)
         else:
             _verify_protected_offline_attestation(
-                frozen, sha, expected_archive_digest, protected_offline_bundle)
+                frozen, sha, expected_archive_digest, protected_offline_bundle,
+                **({"expected_event": expected_event} if expected_event != "workflow_dispatch" else {}))
         actual_id = _inspect_frozen_archive(frozen, sha, expected_image_id,
                                             require_svelte_only=require_svelte_only)
     return {

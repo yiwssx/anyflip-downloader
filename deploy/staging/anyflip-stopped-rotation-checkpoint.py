@@ -56,7 +56,7 @@ def _request(a, pair_verifier):
             or (preservation and request["prior_work_acknowledgement"] != a.PRESERVATION_ACK)
             or request["application"] != a.APP or request["environment"] != "staging"
             or request["maintenance"] != a.MAINTENANCE
-            or request["scratch_volume"] != SCRATCH
+            or request["scratch_volume"] != a.SCRATCH_VOLUME
             or not isinstance(request["scratch_created_at"], str)
             or not 1 <= len(request["scratch_created_at"]) <= 64
             or request["rotation_inputs_sha256"] != a._digest(pair)
@@ -261,7 +261,7 @@ def _capacity(a, paths, total):
             raise a.RotationRefused("insufficient protected checkpoint capacity")
 
 
-def _produce(a, helpers):
+def _produce(a, helpers, *, expected_stopped_epoch=None):
     _, _, verifier = helpers
     _checkpoint_unused(a)
     request, pair = _request(a, verifier)
@@ -277,6 +277,12 @@ def _produce(a, helpers):
     epoch = a._stop_marker(helpers[0], pair["from"]) if preservation else None
     if preservation and epoch["container_id"] != stage[0]:
         raise a.RotationRefused("stopped preservation epoch does not match Stage")
+    # A bounded caller must pass its independently enrolled stopped epoch.
+    # Never replace that authority with a newly observed stop or live checkpoint.
+    if expected_stopped_epoch is not None and (
+            not preservation or not a._valid_stop_marker(expected_stopped_epoch)
+            or epoch != expected_stopped_epoch):
+        raise a.RotationRefused("enrolled stopped epoch changed before checkpoint")
     if recovery_id in (source_id, scratch_id):
         raise a.RotationRefused("checkpoint recovery aliases a volume")
     attempt_path = a.RECOVERY / "checkpoint-attempt.json"
@@ -322,7 +328,7 @@ def _produce(a, helpers):
                    "rotation_inputs_sha256": a._digest(pair),
                    "source_commit": pair["from"]["source_commit"],
                    "image_id": pair["from"]["image_id"], "data_sha256": before,
-                   "bytes": total, "scratch_volume": SCRATCH,
+                   "bytes": total, "scratch_volume": a.SCRATCH_VOLUME,
                    "scratch_created_at": request["scratch_created_at"]}
     if preservation:
         journal.update(kind=a.PRESERVATION_ATTEMPT_KIND,

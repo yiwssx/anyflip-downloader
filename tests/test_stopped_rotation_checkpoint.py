@@ -167,14 +167,18 @@ class TransactionTests(unittest.TestCase):
     def run_case(self, *, live=False, occupied=False, before_journal_error=False,
                  copy_error=False, drift_after_backup=False, corrupt_scratch=False,
                  result_error=False, existing_intent=False, changed_journal=False,
-                 preservation=False, epoch_drift=False):
+                 preservation=False, epoch_drift=False, bounded_scratch=None,
+                 expected_stopped_epoch=None):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp).resolve()
             slot, recovery, src, scratch = [root / p for p in ("slot", "recovery", "src", "scratch")]
             for d in (slot, recovery, src, scratch):
                 d.mkdir()
             (slot / "inputs").mkdir()
-            request = PRESERVATION_REQUEST if preservation else REQUEST
+            request = dict(PRESERVATION_REQUEST if preservation else REQUEST)
+            if bounded_scratch is not None:
+                request["scratch_volume"] = bounded_scratch
+                stack.enter_context(patch.object(a, "SCRATCH_VOLUME", bounded_scratch))
             (slot / "checkpoint-intent.json").write_text(json.dumps(request))
             (slot / "inputs/rotation.json").write_text(json.dumps(PAIR))
             (src / "job").write_bytes(b"private test fixture")
@@ -225,7 +229,7 @@ class TransactionTests(unittest.TestCase):
             stack.enter_context(patch.object(a, "_write_once", side_effect=write))
             result = None
             try:
-                result = c._produce(a, HELPERS)
+                result = c._produce(a, HELPERS, expected_stopped_epoch=expected_stopped_epoch)
             except (a.RotationRefused, OSError):
                 pass
             self.assertEqual(a._data_receipt(src), digest)
@@ -276,6 +280,21 @@ class TransactionTests(unittest.TestCase):
                 with self.assertRaises(a.RotationRefused):
                     c._produce(a, HELPERS)
             return result, attempt, receipt, len(events), bool(list(scratch.iterdir()))
+
+    def test_bounded_generation_checkpoint_reuses_native_copy(self):
+        result, attempt, receipt, copies, scratch_data = self.run_case(
+            preservation=True, bounded_scratch="rcat-anyflip-stage-bounded-" + "b" * 40,
+            expected_stopped_epoch=EPOCH)
+        self.assertTrue(attempt and receipt and scratch_data)
+        self.assertEqual(copies, 2)
+        self.assertEqual(result["stopped_epoch"], EPOCH)
+
+    def test_bounded_epoch_drift_refuses_before_attempt_or_copy(self):
+        result, attempt, receipt, copies, scratch_data = self.run_case(
+            preservation=True, expected_stopped_epoch={**EPOCH, "finished_at": "2026-11-30T16:00:00Z"})
+        self.assertIsNone(result)
+        self.assertFalse(attempt or receipt or scratch_data)
+        self.assertEqual(copies, 0)
 
     def test_checkpoint_real_copy_and_exact_consumer_v2_receipt(self):
         result, attempt, receipt, copies, scratch_data = self.run_case()

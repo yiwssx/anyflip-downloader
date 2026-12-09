@@ -406,5 +406,269 @@ class SwitchTests(unittest.TestCase):
         self.assertIsNone(result)
 
 
+
+class BoundedCustodyTests(unittest.TestCase):
+    """Only synthetic objects and mocked read-only native checks; no Host."""
+    def fixture(self):
+        now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+        window = {"issued_at": "2026-12-08T00:00:00Z", "expires_at": "2026-12-09T00:00:00Z"}
+        parent = {"kind": "rcat.stage.l3.intake.v1", "enabled": True, "pending": {}, **window}
+        def raw(obj):
+            return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("ascii")
+        enrollment = {"baseline": adapter.BOUNDED_BASELINE["source_commit"],
+                      "bridge": "a" * 40, "version": "v0.2.0-rc.118",
+                      "anyflip_verifier": "/opt/reviewed/verify-attested-staging-archive.py"}
+        companion = {"kind": "rcat.stage.l3.bounded-pilot.v1",
+                     "intake_policy_digest": adapter._bounded_hash(raw(parent)),
+                     "pending": {"anyflip": enrollment}, **window}
+        machine = "b" * 32
+        policy = {"kind": "rcat.anyflip.stage.bounded-rotation.v1", "enabled": True,
+                  "machine_id": machine, "baseline": dict(adapter.BOUNDED_BASELINE),
+                  "bridge": enrollment["bridge"], "version": enrollment["version"],
+                  "authority_digest": adapter._bounded_hash(raw(companion)),
+                  "maintenance": adapter.MAINTENANCE, **window}
+        pin = {"source": "c" * 40, "run_id": 123, "artifact_id": 456, "event": "push",
+               "wrapper_digest": "sha256:" + "d" * 64, "subject_digest": "sha256:" + "e" * 64,
+               "image_id": "sha256:" + "f" * 64, "version": policy["version"],
+               "anyflip_verifier": enrollment["anyflip_verifier"]}
+        attempt = {"authority_digest": policy["authority_digest"], "source": pin["source"]}
+        resolved = {"kind": "rcat.stage.l3.bounded-custody.v1",
+                    "authority_digest": policy["authority_digest"], "pins": pin, "deployment_executed": False}
+        receipt = {"kind": "rcat.stage.l3.custody.v1", "target": "anyflip",
+                   "pins_digest": adapter._digest(pin), "source": pin["source"],
+                   "run_id": pin["run_id"], "artifact_id": pin["artifact_id"],
+                   "subject_digest": pin["subject_digest"], "bundle_digest": "sha256:" + "1" * 64,
+                   "deployment_executed": False}
+        return [policy, parent, companion, attempt, resolved, receipt], machine, now, raw
+
+    def test_exact_candidate_and_no_execution_authority(self):
+        rows, machine, now, raw = self.fixture()
+        result = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        self.assertEqual(result["source_commit"], rows[4]["pins"]["source"])
+        self.assertEqual(result["archive_digest"], rows[4]["pins"]["subject_digest"])
+        self.assertEqual(result["policy_digest"], adapter._bounded_hash(raw(rows[0])))
+        self.assertNotIn("github_comment_id", result)
+        self.assertNotIn("staging_execution_enabled", result)
+
+    def test_changed_policy_custody_replay_and_event_refuse(self):
+        changes = [(0, "enabled", False), (0, "machine_id", "e" * 32),
+                   (0, "baseline", {}), (0, "expires_at", "2026-12-10T00:00:00Z"),
+                   (0, "bridge", "9" * 40), (1, "enabled", False),
+                   (2, "pending", {}), (3, "source", "9" * 40),
+                   (4, "deployment_executed", True), (5, "pins_digest", "sha256:" + "0" * 64)]
+        for index, key, value in changes:
+            rows, machine, now, raw = self.fixture()
+            rows[index][key] = value
+            with self.subTest(index=index, key=key), self.assertRaises(adapter.RotationRefused):
+                adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        for key, value in (("event", "workflow_dispatch"), ("source", adapter.BOUNDED_BASELINE["source_commit"]),
+                           ("source", "a" * 40), ("run_id", True),
+                           ("subject_digest", adapter.BOUNDED_BASELINE["archive_digest"])):
+            rows, machine, now, raw = self.fixture()
+            rows[4]["pins"][key] = value
+            with self.subTest(pin=key), self.assertRaises(adapter.RotationRefused):
+                adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+
+    def test_execution_grant_requires_explicit_cold_root_policy(self):
+        rows, machine, now, raw = self.cold_fixture()
+        rows[0]["execution_authorized"] = True
+        result = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        self.assertIs(result["execution_authorized"], True)
+        rows[0]["execution_authorized"] = False
+        with self.assertRaises(adapter.RotationRefused):
+            adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        del rows[0]["execution_authorized"]
+        self.assertNotIn("execution_authorized", adapter._bounded_candidate(*(raw(x) for x in rows), machine, now))
+        with patch.object(adapter, "_bounded_generation") as generation, patch.object(adapter, "_write_once") as write:
+            with self.assertRaises(adapter.RotationRefused):
+                adapter._bounded_execute_locked(HELPERS, {"candidate": result | {"execution_authorized": False}}, lambda: None)
+            generation.assert_not_called()
+            write.assert_not_called()
+
+    def test_expired_policy_refuses(self):
+        rows, machine, now, raw = self.fixture()
+        with self.assertRaises(adapter.RotationRefused):
+            adapter._bounded_candidate(*(raw(x) for x in rows), machine, now + timedelta(days=2))
+
+    def test_native_archive_reverification_binds_bytes_bundle_and_push(self):
+        rows, machine, now, raw = self.fixture()
+        bundle_bytes = b"synthetic signed bundle fixture"
+        rows[5]["bundle_digest"] = adapter._bounded_hash(bundle_bytes)
+        candidate = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        with tempfile.TemporaryDirectory() as directory:
+            custody = Path(directory)
+            archive = custody / ("anyflip-web_" + candidate["version"] + "_linux_amd64.docker.tar")
+            archive.write_bytes(b"synthetic archive")
+            bundle = custody / "bundle.jsonl"
+            bundle.write_bytes(bundle_bytes)
+            (custody / "receipt.json").write_bytes(raw(rows[5]))
+            expected = {"status": "signed_staging_archive_verified",
+                        "source_commit": candidate["source_commit"],
+                        "archive_digest": candidate["archive_digest"],
+                        "image_id": candidate["image_id"],
+                        "production_execution_enabled": False, "docker_image_loaded": False}
+            verify = Mock(return_value=expected)
+            verifier = types.SimpleNamespace(archive_verifier=types.SimpleNamespace(verify_archive=verify))
+            with patch.object(adapter, "_protected_dir"), patch.object(adapter, "_protected_file"), \
+                 patch.object(adapter, "_bounded_raw", side_effect=lambda p, **kw: p.read_bytes()):
+                self.assertEqual(adapter._bounded_verified_archive(custody, candidate, verifier), expected)
+                verify.assert_called_once_with(archive, candidate["source_commit"],
+                    candidate["archive_digest"], candidate["image_id"],
+                    require_svelte_only=True, protected_offline_bundle=bundle, expected_event="push")
+                verify.reset_mock()
+                bundle.write_bytes(b"tampered")
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_verified_archive(custody, candidate, verifier)
+                verify.assert_not_called()
+                bundle.write_bytes(bundle_bytes)
+                verify.return_value = {**expected, "docker_image_loaded": True}
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_verified_archive(custody, candidate, verifier)
+
+    def test_pair_uses_old_signed_bytes_not_old_approval(self):
+        rows, machine, now, raw = self.fixture()
+        candidate = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        before = adapter.BOUNDED_BASELINE
+        with tempfile.TemporaryDirectory() as directory:
+            slot = Path(directory)
+            inputs = slot / "inputs"
+            inputs.mkdir()
+            archive = inputs / before["filename"]
+            archive.write_bytes(b"synthetic baseline archive")
+            bundle = inputs / (before["filename"] + ".attestation.jsonl")
+            bundle.write_bytes(b"synthetic baseline bundle")
+            (slot / "attempt.json").write_text("consumed old attempt")
+            expected = {"status": "signed_staging_archive_verified",
+                        "source_commit": before["source_commit"], "archive_digest": before["archive_digest"],
+                        "image_id": before["image_id"],
+                        "production_execution_enabled": False, "docker_image_loaded": False}
+            verify = Mock(return_value=expected)
+            verifier = types.SimpleNamespace(ARTIFACT_KEYS=set(before), ROTATION_KIND="rcat.anyflip.stage.rotation_inputs",
+                       _archive_entry=lambda x: x, _historical_baseline=lambda x: False,
+                       archive_verifier=types.SimpleNamespace(verify_archive=verify))
+            with patch.object(adapter, "SLOT", slot), patch.object(adapter, "_protected_dir"), \
+                 patch.object(adapter, "_protected_file"), \
+                 patch.object(adapter, "_bounded_raw", side_effect=lambda p, **kw: p.read_bytes()):
+                result = adapter._bounded_signed_pair(candidate, verifier)
+                self.assertEqual(result["rotation_inputs"]["from"], before)
+                self.assertEqual(result["rotation_inputs"]["to"]["source_commit"], candidate["source_commit"])
+                self.assertEqual(result["rotation_inputs_sha256"], adapter._digest(result["rotation_inputs"]))
+                self.assertEqual(result["publication_events"], {"from": "workflow_dispatch", "to": "push"})
+                verify.assert_called_once_with(archive, before["source_commit"], before["archive_digest"],
+                    before["image_id"], require_svelte_only=True, protected_offline_bundle=bundle,
+                    expected_event="workflow_dispatch")
+                verify.return_value = {**expected, "image_id": candidate["image_id"]}
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_signed_pair(candidate, verifier)
+            self.assertEqual((slot / "attempt.json").read_text(), "consumed old attempt")
+            self.assertEqual(set(p.name for p in slot.iterdir()), {"inputs", "attempt.json"})
+
+    def cold_fixture(self):
+        rows, machine, now, raw = self.fixture()
+        rows[0].update(kind=adapter.BOUNDED_COLD_KIND, stopped_epoch=EPOCH,
+                       prior_work_acknowledgement=adapter.PRESERVATION_ACK)
+        return rows, machine, now, raw
+
+    def test_stopped_authority_is_domain_separated_and_never_claims_prior_idle(self):
+        rows, machine, now, raw = self.cold_fixture()
+        result = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        self.assertEqual(result["stopped_epoch"], EPOCH)
+        self.assertIs(result["prior_idle_verified"], False)
+        self.assertEqual(result["prior_in_memory_work"], "unknown")
+        for key, value in (("stopped_epoch", {}), ("prior_work_acknowledgement", "idle"),
+                           ("kind", "rcat.anyflip.stage.bounded-rotation.v1")):
+            rows, machine, now, raw = self.cold_fixture()
+            rows[0][key] = value
+            with self.subTest(key=key), self.assertRaises(adapter.RotationRefused):
+                adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+
+    def test_cold_snapshot_refuses_epoch_drift_without_idle_or_compose(self):
+        candidate = {"stopped_epoch": EPOCH}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(adapter, "_stop_marker", return_value=EPOCH) as stopped, \
+             patch.object(adapter, "_volume", return_value=Path(directory)), \
+             patch.object(adapter, "_no_mount_below") as mounts, \
+             patch.object(adapter, "_idle") as idle, patch.object(adapter, "_compose") as compose:
+            snapshot = adapter._bounded_cold_snapshot(HELPERS[0], candidate)
+            self.assertEqual(snapshot["stopped_epoch"], EPOCH)
+            self.assertIs(snapshot["exclusive_maintenance_verified"], False)
+            self.assertIs(snapshot["prior_idle_verified"], False)
+            mounts.assert_called_once_with(Path(directory))
+            stopped.side_effect = [EPOCH, {**EPOCH, "finished_at": "2026-11-30T16:00:00Z"}]
+            with self.assertRaises(adapter.RotationRefused):
+                adapter._bounded_cold_snapshot(HELPERS[0], candidate)
+            idle.assert_not_called()
+            compose.assert_not_called()
+
+    def test_fresh_generation_never_reuses_historical_slot_or_scratch(self):
+        rows, machine, now, raw = self.cold_fixture()
+        candidate = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        pair = {"from": adapter.BOUNDED_BASELINE, "to": {"source_commit": candidate["source_commit"]}}
+        signed = {"rotation_inputs": pair, "rotation_inputs_sha256": adapter._digest(pair)}
+        with tempfile.TemporaryDirectory() as directory, patch.object(adapter, "_protected_dir"), \
+             patch.object(adapter, "_docker", return_value=adapter.SCRATCH_VOLUME) as docker:
+            root = Path(directory)
+            old_slot, old_recovery = root / "old-slot", root / "old-recovery"
+            old_slot.mkdir()
+            old_recovery.mkdir()
+            (old_slot / "attempt.json").write_text("historical consumed slot")
+            with patch.object(adapter, "SLOT", old_slot), patch.object(adapter, "RECOVERY", old_recovery), \
+                 patch.object(adapter, "BOUNDED_POLICY", root / "policy.json"):
+                planned = adapter._bounded_generation(HELPERS[0], candidate, signed)
+                self.assertNotEqual(planned["slot"], str(old_slot))
+                self.assertNotEqual(planned["recovery"], str(old_recovery))
+                self.assertNotEqual(planned["scratch_volume"], adapter.SCRATCH_VOLUME)
+                self.assertFalse(planned["provisioned"])
+                self.assertFalse(planned["staging_execution_enabled"])
+                docker.return_value = planned["scratch_volume"]
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_generation(HELPERS[0], candidate, signed)
+                docker.return_value = adapter.SCRATCH_VOLUME
+                Path(planned["reservation"]).write_text("consumed")
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_generation(HELPERS[0], candidate, signed)
+                self.assertEqual((old_slot / "attempt.json").read_text(), "historical consumed slot")
+                self.assertEqual(list(old_recovery.iterdir()), [])
+
+    def test_bounded_reservation_precedes_generation_and_preserves_failure(self):
+        rows, machine, now, raw = self.cold_fixture()
+        rows[0]["execution_authorized"] = True
+        candidate = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        pair = {"from": adapter.BOUNDED_BASELINE, "to": {"source_commit": candidate["source_commit"]}}
+        signed = {"rotation_inputs": pair, "rotation_inputs_sha256": adapter._digest(pair)}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gen = {"slot": str(root / "fresh"), "recovery": str(root / "recovery"),
+                   "scratch_volume": "rcat-anyflip-stage-bounded-" + candidate["source_commit"],
+                   "reservation": str(root / "attempt.json")}
+            report = {"candidate": candidate, "signed_pair": signed, "fresh_generation": gen,
+                      "status": "custody_and_stopped_baseline_verified"}
+            result_path = root / (adapter.BOUNDED_PREFIX + ".native-result.json")
+            def refuse(directory):
+                self.assertTrue(Path(gen["reservation"]).is_file())
+                raise OSError("fixture provisioning refused")
+            with patch.object(adapter, "_bounded_generation", return_value=gen), \
+                 patch.object(adapter, "_load", side_effect=[types.SimpleNamespace(), object(), object()]), \
+                 patch.object(adapter, "_bounded_new_dir", side_effect=refuse), \
+                 patch.object(adapter, "_compose") as compose:
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_execute_locked(HELPERS, report, lambda *args, **kwargs: None)
+                compose.assert_not_called()
+            self.assertTrue(Path(gen["reservation"]).is_file())
+            self.assertEqual(json.loads(result_path.read_text())["status"], "failed_operator_recovery_required")
+
+    def test_preflight_refuses_consumed_marker_before_host_or_docker(self):
+        with patch.object(adapter, "_helpers", return_value=HELPERS), \
+             patch.object(adapter, "_rotation_lock") as lock, \
+             patch.object(adapter, "_protected_dir"), \
+             patch.object(adapter.os.path, "lexists", return_value=True), \
+             patch.object(adapter, "_host") as host, patch.object(adapter, "_docker") as docker:
+            lock.return_value.__enter__.return_value = None
+            with self.assertRaises(adapter.RotationRefused):
+                adapter.bounded_preflight()
+            host.assert_not_called()
+            docker.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
