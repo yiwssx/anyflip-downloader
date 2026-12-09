@@ -1005,6 +1005,11 @@ def _bounded_candidate(policy_raw, parent_raw, companion_raw, attempt_raw, resol
     cold = p.get("kind") == BOUNDED_COLD_KIND
     if cold:
         keys |= {"stopped_epoch", "prior_work_acknowledgement"}
+        # Existing v2 preflight policies remain read-only. Only an explicitly
+        # enrolled root-local grant can authorize the native transaction.
+        if "execution_authorized" in p:
+            keys.add("execution_authorized")
+            _bounded_require(p["execution_authorized"] is True)
         _bounded_require(_valid_stop_marker(p.get("stopped_epoch"))
                          and p.get("prior_work_acknowledgement") == PRESERVATION_ACK)
     _bounded_require(set(p) == keys and p["kind"] in (
@@ -1074,6 +1079,8 @@ def _bounded_candidate(policy_raw, parent_raw, companion_raw, attempt_raw, resol
                      and receipt["bundle_digest"] != "sha256:" + "0" * 64)
     cold_facts = ({"stopped_epoch": p["stopped_epoch"], "prior_idle_verified": False,
                    "prior_in_memory_work": "unknown"} if cold else {})
+    if cold and p.get("execution_authorized") is True:
+        cold_facts["execution_authorized"] = True
     return {**cold_facts, "policy_digest": _bounded_hash(policy_raw), "authority_digest": p["authority_digest"],
             "pins_digest": _digest(pin), "source_commit": pin["source"],
             "archive_digest": pin["subject_digest"], "image_id": pin["image_id"],
@@ -1192,8 +1199,9 @@ def _bounded_generation(fixed, candidate, pair):
     marker = BOUNDED_POLICY.with_name(BOUNDED_PREFIX + ".native-attempt.json")
     for parent in (slot.parent, recovery.parent):
         _protected_dir(parent)
+    result = marker.with_name(BOUNDED_PREFIX + ".native-result.json")
     _bounded_require(slot != SLOT and recovery != RECOVERY and scratch != SCRATCH_VOLUME
-                     and not any(os.path.lexists(p) for p in (slot, recovery, marker)))
+                     and not any(os.path.lexists(p) for p in (slot, recovery, marker, result)))
     names = _docker(fixed, ["volume", "ls", "--format", "{{.Name}}"]).splitlines()
     _bounded_require(len(names) == len(set(names)) and scratch not in names)
     return {"slot": str(slot), "recovery": str(recovery), "scratch_volume": scratch,
@@ -1202,62 +1210,226 @@ def _bounded_generation(fixed, candidate, pair):
             "checkpoint_executed": False, "staging_execution_enabled": False}
 
 
-def bounded_preflight():
-    """Read-only native preflight for a future separate scheduled caller.
 
-    Never creates a slot, consumes authority, imports, stops or starts Stage.
-    The stopped-policy path never calls live idle or restarts the baseline.
-    It proves only stopped identity, signed bytes and fresh-generation planning;
-    exclusive host-writer exclusion remains a separate execution prerequisite.
-    """
-    fixed, _, verifier = _helpers()
+def bounded_preflight():
+    """Read-only native preflight. No write, import or activation authority."""
+    helpers = _helpers()
     with _rotation_lock():
-        _protected_dir(BOUNDED_POLICY.parent, private=True)
-        _protected_dir(L3_PARENT.parent, private=True)
-        _protected_dir(L3_ROOT, private=True)
-        marker = BOUNDED_POLICY.with_name(BOUNDED_PREFIX + ".native-attempt.json")
-        _bounded_require(not os.path.lexists(marker))
-        machine = _bounded_raw(Path("/etc/machine-id"), mode=(0o444, 0o644), limit=64).decode("ascii").strip()
-        paths = (BOUNDED_POLICY, L3_PARENT, L3_COMPANION, L3_ROOT / (BOUNDED_PREFIX + ".attempt"),
-                 L3_ROOT / (BOUNDED_PREFIX + ".resolved.json"))
-        raws = tuple(_bounded_raw(path) for path in paths)
-        pin = _bounded_json(raws[-1])["pins"]
-        custody = L3_ROOT / ("anyflip-" + _digest(pin)[7:])
-        _protected_dir(custody, private=True)
-        receipt = custody / "receipt.json"
-        receipt_raw = _bounded_raw(receipt)
-        candidate = _bounded_candidate(*raws, receipt_raw, machine, datetime.now(timezone.utc))
-        _host(fixed)
-        _image(fixed, BOUNDED_BASELINE, strict=True)
-        cold = "stopped_epoch" in candidate
-        if cold:
-            snapshot = _bounded_cold_snapshot(fixed, candidate)
-        else:
-            stage = _stage(fixed, [BOUNDED_BASELINE])
-            _idle(fixed)
-            _volume(fixed)
-        _bounded_verified_archive(custody, candidate, verifier)
-        pair = _bounded_signed_pair(candidate, verifier)
-        if cold:
-            generation = _bounded_generation(fixed, candidate, pair)
-            _bounded_require(_bounded_cold_snapshot(fixed, candidate) == snapshot
-                             and _bounded_generation(fixed, candidate, pair) == generation)
-        else:
-            _idle(fixed)
-            _bounded_require(_stage(fixed, [BOUNDED_BASELINE]) == stage)
-        _bounded_require(not os.path.lexists(marker)
+        report, _ = _bounded_preflight_locked(helpers)
+        return report
+
+
+def _bounded_preflight_locked(helpers):
+    """Return verified facts and a recheck of the actual enrolled authority.
+
+    Only called while holding the existing outer rotation lock.
+    """
+    fixed, _, verifier = helpers
+    _protected_dir(BOUNDED_POLICY.parent, private=True)
+    _protected_dir(L3_PARENT.parent, private=True)
+    _protected_dir(L3_ROOT, private=True)
+    marker = BOUNDED_POLICY.with_name(BOUNDED_PREFIX + ".native-attempt.json")
+    result_path = marker.with_name(BOUNDED_PREFIX + ".native-result.json")
+    _bounded_require(not os.path.lexists(marker) and not os.path.lexists(result_path))
+    machine = _bounded_raw(Path("/etc/machine-id"), mode=(0o444, 0o644), limit=64).decode("ascii").strip()
+    paths = (BOUNDED_POLICY, L3_PARENT, L3_COMPANION, L3_ROOT / (BOUNDED_PREFIX + ".attempt"),
+             L3_ROOT / (BOUNDED_PREFIX + ".resolved.json"))
+    raws = tuple(_bounded_raw(path) for path in paths)
+    pin = _bounded_json(raws[-1])["pins"]
+    custody = L3_ROOT / ("anyflip-" + _digest(pin)[7:])
+    _protected_dir(custody, private=True)
+    receipt = custody / "receipt.json"
+    receipt_raw = _bounded_raw(receipt)
+    candidate = _bounded_candidate(*raws, receipt_raw, machine, datetime.now(timezone.utc))
+    _host(fixed)
+    _image(fixed, BOUNDED_BASELINE, strict=True)
+    cold = "stopped_epoch" in candidate
+    if cold:
+        snapshot = _bounded_cold_snapshot(fixed, candidate)
+    else:
+        stage = _stage(fixed, [BOUNDED_BASELINE])
+        _idle(fixed)
+        _volume(fixed)
+    _bounded_verified_archive(custody, candidate, verifier)
+    pair = _bounded_signed_pair(candidate, verifier)
+    if cold:
+        generation = _bounded_generation(fixed, candidate, pair)
+        _bounded_require(_bounded_cold_snapshot(fixed, candidate) == snapshot
+                         and _bounded_generation(fixed, candidate, pair) == generation)
+    else:
+        _idle(fixed)
+        _bounded_require(_stage(fixed, [BOUNDED_BASELINE]) == stage)
+    def recheck(reservation=None, *, stopped=True):
+        _bounded_require((not os.path.lexists(marker) if reservation is None
+                          else _read(marker) == reservation)
+                         and not os.path.lexists(result_path)
                          and tuple(_bounded_raw(path) for path in paths) == raws
                          and _bounded_raw(receipt) == receipt_raw
+                         and _bounded_raw(Path("/etc/machine-id"), mode=(0o444, 0o644), limit=64).decode("ascii").strip() == machine
                          and _bounded_candidate(*raws, receipt_raw, machine,
                                                 datetime.now(timezone.utc)) == candidate)
-        cold_facts = ({"stopped_snapshot": snapshot, "fresh_generation": generation,
-                       "prior_idle_verified": False, "prior_in_memory_work": "unknown"} if cold else {})
-        return {**cold_facts, "kind": "rcat.anyflip.stage.bounded_preflight.v1",
-                "status": ("custody_and_stopped_baseline_verified" if cold else
-                           "custody_and_current_idle_verified"),
-                "candidate": candidate, "signed_pair": pair, "exclusive_maintenance_verified": False,
-                "artifact_bytes_verified": True, "staging_execution_enabled": False,
-                "production_execution_enabled": False}
+        if cold and stopped:
+            _bounded_require(_bounded_cold_snapshot(fixed, candidate) == snapshot)
+
+    recheck()
+    cold_facts = ({"stopped_snapshot": snapshot, "fresh_generation": generation,
+                   "prior_idle_verified": False, "prior_in_memory_work": "unknown"} if cold else {})
+    report = {**cold_facts, "kind": "rcat.anyflip.stage.bounded_preflight.v1",
+            "status": ("custody_and_stopped_baseline_verified" if cold else
+                       "custody_and_current_idle_verified"),
+            "candidate": candidate, "signed_pair": pair, "exclusive_maintenance_verified": False,
+            "artifact_bytes_verified": True, "staging_execution_enabled": False,
+            "production_execution_enabled": False}
+    return report, recheck
+
+
+def _bounded_new_dir(path):
+    _protected_dir(path.parent)
+    path.mkdir(mode=0o700, exist_ok=False)
+    _protected_dir(path, private=True)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _bounded_execute_locked(helpers, report, recheck):
+    """One stopped-baseline transaction using existing native implementations.
+
+    Caller holds the fixed rotation lock. Root enrollment explicitly attests
+    continuing exclusive maintenance/no competing host writers; observation
+    of the stopped container cannot establish that external obligation.
+    No synthetic issue approval, no historical slot reuse, no automatic retry.
+    """
+    fixed, _, verifier = helpers
+    candidate = report["candidate"]
+    _bounded_require(candidate.get("execution_authorized") is True
+                     and "stopped_epoch" in candidate
+                     and report.get("status") == "custody_and_stopped_baseline_verified")
+    signed = report["signed_pair"]
+    pair = signed["rotation_inputs"]
+    gen = _bounded_generation(fixed, candidate, signed)
+    _bounded_require(gen == report["fresh_generation"])
+    marker = Path(gen["reservation"])
+    result_path = marker.with_name(BOUNDED_PREFIX + ".native-result.json")
+    reservation = {"kind": "rcat.anyflip.stage.bounded-native-attempt.v1",
+                   "candidate": candidate, "rotation_inputs_sha256": _digest(pair),
+                   "generation": gen, "prior_idle_verified": False,
+                   "prior_in_memory_work": "unknown"}
+    # Load the reviewed native modules into a private module instance; its
+    # derived fixed paths never alter the manual caller's module or globals.
+    a = _load(CODE / "deploy/staging/anyflip-reusable-stage-adapter.py", "bounded_rotation_generation")
+    checkpoint = _load(CODE / "deploy/staging/anyflip-stopped-rotation-checkpoint.py", "bounded_checkpoint")
+    importer = _load(CODE / "deploy/staging/anyflip-protected-import-preparation.py", "bounded_import")
+    a.SLOT, a.RECOVERY = Path(gen["slot"]), Path(gen["recovery"])
+    a.SCRATCH_VOLUME = gen["scratch_volume"]
+    recheck()
+    _write_once(marker, reservation)
+    facts = {"kind": "rcat.anyflip.stage.bounded-native-result.v1",
+             "reservation_sha256": _digest(reservation),
+             "source_commit": candidate["source_commit"],
+             "image_id": candidate["image_id"],
+             "prior_idle_verified": False, "prior_in_memory_work": "unknown",
+             "independent_runtime_verification": False,
+             "production_execution_enabled": False}
+    activated = False
+    context = None
+    try:
+        recheck(reservation)
+        for directory in (a.SLOT, a.RECOVERY, a.SLOT / "inputs", a.SLOT / "import-preparation"):
+            recheck(reservation)
+            _bounded_new_dir(directory)
+        custody = L3_ROOT / ("anyflip-" + candidate["pins_digest"][7:])
+        for side, source_dir, bundle_name, bundle_digest in (
+                ("from", SLOT / "inputs", pair["from"]["filename"] + ".attestation.jsonl",
+                 signed["baseline_bundle_digest"]),
+                ("to", custody, "bundle.jsonl", candidate["bundle_digest"])):
+            entry = pair[side]
+            recheck(reservation)
+            _protected_dir(source_dir, private=True)
+            importer._file(source_dir / entry["filename"], entry["archive_digest"],
+                           importer.LIMIT, destination=a.SLOT / "inputs" / entry["filename"])
+            importer._file(source_dir / bundle_name, bundle_digest, importer.BUNDLE_LIMIT,
+                           destination=a.SLOT / "inputs" / (entry["filename"] + ".attestation.jsonl"))
+        a._write_once(a.SLOT / "inputs/rotation.json", pair)
+        recheck(reservation)
+        scratch = a.SCRATCH_VOLUME
+        _bounded_require(scratch not in _docker(fixed, ["volume", "ls", "--format", "{{.Name}}"]).splitlines())
+        _bounded_require(_docker(fixed, ["volume", "create", "--driver", "local",
+            "--label", "rcat.stage.scratch=" + SCRATCH_LABEL,
+            "--label", "rcat.stage.rotation_inputs_sha256=" + _digest(pair), scratch]) == scratch)
+        rows = json.loads(_docker(fixed, ["volume", "inspect", scratch]))
+        _bounded_require(type(rows) is list and len(rows) == 1
+                         and type(rows[0].get("CreatedAt")) is str
+                         and 0 < len(rows[0]["CreatedAt"]) <= 64)
+        request = {"schema_version": 1, "kind": PRESERVATION_INTENT_KIND,
+                   "application": APP, "environment": "staging",
+                   "rotation_inputs_sha256": _digest(pair),
+                   "scratch_volume": scratch, "scratch_created_at": rows[0]["CreatedAt"],
+                   "maintenance": MAINTENANCE, "prior_work_acknowledgement": PRESERVATION_ACK}
+        a._scratch_volume(fixed, request)
+        a._write_once(a.SLOT / "checkpoint-intent.json", request)
+        recheck(reservation)
+        receipt = checkpoint._produce(a, helpers, expected_stopped_epoch=candidate["stopped_epoch"])
+        recheck(reservation)
+        intent = {"schema_version": 1, "kind": "rcat.anyflip.stage.rotation_intent",
+                  "application": APP, "environment": "staging",
+                  "rotation_inputs_sha256": _digest(pair), "backup_receipt_sha256": _digest(receipt),
+                  "compatibility": COMPATIBILITY, "maintenance": MAINTENANCE,
+                  "publication_events": signed["publication_events"]}
+        a._write_once(a.SLOT / "intent.json", intent)
+        artifact = a._verify_local_artifacts(verifier)
+        recheck(reservation)
+        a._write_once(a.SLOT / "import-intent.json", {
+            "schema_version": 1, "kind": "rcat.anyflip.stage.import_preparation_intent",
+            "application": APP, "environment": "staging",
+            "rotation_inputs_sha256": _digest(pair), "intent_sha256": _digest(intent),
+            "artifact_verification_sha256": _digest(artifact),
+            "candidate_archive_digest": candidate["archive_digest"],
+            "candidate_bundle_digest": candidate["bundle_digest"], "maintenance": MAINTENANCE})
+        plan = importer._prepare(a, verifier)
+        recheck(reservation)
+        imported = importer._load_prepared(a, helpers, _digest(plan))
+        _bounded_require(imported.get("host_image_import_verified") is True)
+        recheck(reservation)
+        context = a._context(helpers)
+        _bounded_require(context[0]["from"] == pair["from"] and context[0]["to"] == pair["to"]
+                         and context[1] == receipt and receipt["stopped_epoch"] == candidate["stopped_epoch"])
+        a._ready(helpers, context)
+        _bounded_require(a._context(helpers) == context)
+        recheck(reservation)
+        activated = True
+        a._compose(fixed, "start", pair["to"])
+        a._stage(fixed, [pair["to"]])
+        a._idle(fixed)
+        _bounded_require(a._context(helpers) == context)
+        recheck(reservation, stopped=False)
+    except Exception:
+        # Preserve every partial generation. Only stop a positively identified
+        # failed candidate; never restart the old baseline or restore live data.
+        if activated and context is not None:
+            try:
+                if a._context(helpers) == context:
+                    a._stop_preservation_candidate(helpers, context[0])
+            except Exception:
+                pass
+        _write_once(result_path, {**facts, "status": "failed_operator_recovery_required",
+                                  "running_identity_verified": False, "health_verified": False})
+        raise RotationRefused("bounded stopped rotation failed; preserve native attempt") from None
+    result = {**facts, "status": "stage_rotation_passed",
+              "running_identity_verified": True, "health_verified": True}
+    # Publication failure never causes a second native execution.
+    _write_once(result_path, result)
+    return result
+
+
+def bounded_execute():
+    """Internal fixed root caller only; existing preflight enrollment is not a grant."""
+    helpers = _helpers()
+    with _rotation_lock():
+        report, recheck = _bounded_preflight_locked(helpers)
+        return _bounded_execute_locked(helpers, report, recheck)
 
 
 if __name__ == "__main__":

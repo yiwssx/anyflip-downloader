@@ -469,6 +469,22 @@ class BoundedCustodyTests(unittest.TestCase):
             with self.subTest(pin=key), self.assertRaises(adapter.RotationRefused):
                 adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
 
+    def test_execution_grant_requires_explicit_cold_root_policy(self):
+        rows, machine, now, raw = self.cold_fixture()
+        rows[0]["execution_authorized"] = True
+        result = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        self.assertIs(result["execution_authorized"], True)
+        rows[0]["execution_authorized"] = False
+        with self.assertRaises(adapter.RotationRefused):
+            adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        del rows[0]["execution_authorized"]
+        self.assertNotIn("execution_authorized", adapter._bounded_candidate(*(raw(x) for x in rows), machine, now))
+        with patch.object(adapter, "_bounded_generation") as generation, patch.object(adapter, "_write_once") as write:
+            with self.assertRaises(adapter.RotationRefused):
+                adapter._bounded_execute_locked(HELPERS, {"candidate": result | {"execution_authorized": False}}, lambda: None)
+            generation.assert_not_called()
+            write.assert_not_called()
+
     def test_expired_policy_refuses(self):
         rows, machine, now, raw = self.fixture()
         with self.assertRaises(adapter.RotationRefused):
@@ -613,6 +629,33 @@ class BoundedCustodyTests(unittest.TestCase):
                     adapter._bounded_generation(HELPERS[0], candidate, signed)
                 self.assertEqual((old_slot / "attempt.json").read_text(), "historical consumed slot")
                 self.assertEqual(list(old_recovery.iterdir()), [])
+
+    def test_bounded_reservation_precedes_generation_and_preserves_failure(self):
+        rows, machine, now, raw = self.cold_fixture()
+        rows[0]["execution_authorized"] = True
+        candidate = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        pair = {"from": adapter.BOUNDED_BASELINE, "to": {"source_commit": candidate["source_commit"]}}
+        signed = {"rotation_inputs": pair, "rotation_inputs_sha256": adapter._digest(pair)}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gen = {"slot": str(root / "fresh"), "recovery": str(root / "recovery"),
+                   "scratch_volume": "rcat-anyflip-stage-bounded-" + candidate["source_commit"],
+                   "reservation": str(root / "attempt.json")}
+            report = {"candidate": candidate, "signed_pair": signed, "fresh_generation": gen,
+                      "status": "custody_and_stopped_baseline_verified"}
+            result_path = root / (adapter.BOUNDED_PREFIX + ".native-result.json")
+            def refuse(directory):
+                self.assertTrue(Path(gen["reservation"]).is_file())
+                raise OSError("fixture provisioning refused")
+            with patch.object(adapter, "_bounded_generation", return_value=gen), \
+                 patch.object(adapter, "_load", side_effect=[types.SimpleNamespace(), object(), object()]), \
+                 patch.object(adapter, "_bounded_new_dir", side_effect=refuse), \
+                 patch.object(adapter, "_compose") as compose:
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_execute_locked(HELPERS, report, lambda *args, **kwargs: None)
+                compose.assert_not_called()
+            self.assertTrue(Path(gen["reservation"]).is_file())
+            self.assertEqual(json.loads(result_path.read_text())["status"], "failed_operator_recovery_required")
 
     def test_preflight_refuses_consumed_marker_before_host_or_docker(self):
         with patch.object(adapter, "_helpers", return_value=HELPERS), \
