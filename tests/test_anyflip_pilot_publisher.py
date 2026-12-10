@@ -18,3 +18,90 @@ class PilotTokenTests(unittest.TestCase):
                     b":root {\n  --radius: 0.9rem;\n} evil\n"):
             with self.subTest(new=new),self.assertRaises(ValueError):
                 guard.delta(old,new)
+
+
+class ReviewedColorTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone
+        self.base, self.source = "a"*40, "b"*40
+        self.now = datetime(2026, 12, 10, 4, tzinfo=timezone.utc)
+        self.env = dict(PILOT_BASE=self.base, GITHUB_SHA=self.source,
+                        PILOT_REVIEWED_SOURCE=self.source,
+                        PILOT_ISSUED_AT="2026-12-10T00:00:00Z",
+                        PILOT_EXPIRES_AT="2026-12-11T00:00:00Z",
+                        CANDIDATE_VERSION="v0.2.0-rc.118",
+                        GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main",
+                        GITHUB_ACTOR="yiwssx", GITHUB_ACTOR_ID="48784420",
+                        GITHUB_TRIGGERING_ACTOR="yiwssx", GITHUB_RUN_ATTEMPT="1")
+        self.event = dict(before=self.base, after=self.source, ref="refs/heads/main",
+                          forced=False, deleted=False, repository={"id":1426390606},
+                          sender={"id":48784420})
+        self.old = b"reviewed old bytes\n"
+        self.new = b"reviewed new bytes\n"
+        self.ids = guard.REVIEWED_BLOBS
+        changed = b":100644 100644 " + b" ".join(self.ids) + b" M\0"
+        self.calls = {
+            ("rev-parse","HEAD"): self.source.encode(),
+            ("rev-list","--parents","-n","1",self.base):
+                (self.base + " " + guard.REVIEWED_BASE).encode(),
+            ("rev-list","--parents","-n","1",self.source):
+                (self.source + " " + self.base).encode(),
+            ("status","--porcelain"): b"",
+            self.diff(self.base,self.source): changed + guard.PATH + b"\0",
+            self.diff(guard.REVIEWED_BASE,self.base):
+                b"".join(changed + path + b"\0" for path in sorted(guard.GUARD_PATHS)),
+            ("cat-file","blob",self.ids[0].decode()): self.old,
+            ("cat-file","blob",self.ids[1].decode()): self.new,
+        }
+
+    @staticmethod
+    def diff(a,b):
+        return ("diff-tree","--no-commit-id","--raw","-r","-z","--no-renames",
+                "--no-abbrev",a,b,"--")
+
+    def call(self, env=None, event=None):
+        from hashlib import sha256
+        from unittest.mock import patch
+        pins = tuple(sha256(x).hexdigest() for x in (self.old,self.new))
+        with patch.object(guard,"REVIEWED_SHA256",pins):
+            return guard.validate(env or self.env,event or self.event,lambda *args:self.calls[args],self.now)
+
+    def test_exact_enrolled_commit_with_exact_paths_passes(self):
+        self.call()
+
+    def test_owner_event_window_and_exact_source_retained(self):
+        for fields in (
+            {"PILOT_REVIEWED_SOURCE": "c"*40}, {"PILOT_REVIEWED_SOURCE": ""},
+            {"PILOT_EXPIRES_AT": "2026-12-10T01:00:00Z"},
+            {"GITHUB_RUN_ATTEMPT": "2"}, {"GITHUB_ACTOR_ID": "00000000"},
+            {"GITHUB_TRIGGERING_ACTOR": "other"}, {"GITHUB_REF":"refs/heads/not-main"},
+            {"CANDIDATE_VERSION":"v0.2.0-rc.117"},
+        ):
+            with self.subTest(fields=fields),self.assertRaises(ValueError):
+                self.call(env=dict(self.env,**fields))
+        for fields in ({"forced":True}, {"deleted":True}, {"sender":{"id":1}}):
+            with self.subTest(fields=fields),self.assertRaises(ValueError):
+                self.call(event=dict(self.event,**fields))
+
+    def test_extra_prep_paths_veto(self):
+        k = self.diff(guard.REVIEWED_BASE,self.base)
+        self.calls[k] += self.calls[self.diff(self.base,self.source)]
+        with self.assertRaises(ValueError):
+            self.call()
+
+    def test_extra_candidate_paths_veto(self):
+        k = self.diff(self.base,self.source)
+        self.calls[k] += self.calls[k].replace(guard.PATH,b"README.md")
+        with self.assertRaises(ValueError):
+            self.call()
+
+    def test_git_mode_or_drift_veto(self):
+        k = self.diff(self.base,self.source)
+        self.calls[k] = self.calls[k].replace(b":100644 100644",b":100644 120000")
+        with self.assertRaises(ValueError):
+            self.call()
+
+    def test_bytes_not_merely_git_metadata(self):
+        self.calls[("cat-file","blob",self.ids[1].decode())] += b"x"
+        with self.assertRaises(ValueError):
+            self.call()

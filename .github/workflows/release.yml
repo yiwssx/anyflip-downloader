@@ -47,6 +47,7 @@ jobs:
         if: github.event_name == 'push'
         env:
           PILOT_BASE: ${{ vars.RCAT_ANYFLIP_PILOT_BASE }}
+          PILOT_REVIEWED_SOURCE: ${{ vars.RCAT_ANYFLIP_PILOT_EXACT_SOURCE }}
           PILOT_ISSUED_AT: ${{ vars.RCAT_ANYFLIP_PILOT_ISSUED_AT }}
           PILOT_EXPIRES_AT: ${{ vars.RCAT_ANYFLIP_PILOT_EXPIRES_AT }}
           CANDIDATE_VERSION: ${{ vars.RCAT_ANYFLIP_PILOT_VERSION }}
