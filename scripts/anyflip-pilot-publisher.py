@@ -19,7 +19,9 @@ REVIEWED_BLOBS = (b"dd1ac1e5db5d7021c789cd0ab6faed94cbd71865",
 REVIEWED_SHA256 = ("52d12a12e1116b4a6869716014a7edd6b79d3ab351113b53924c631ba4920be7",
                    "8b1da32ca5e9c5fd472f579873efd49d1e4d4692627b31cf6219d1ba7c1f17a4")
 GUARD_PATHS = {b".github/workflows/release.yml", b"scripts/anyflip-pilot-publisher.py",
-               b"tests/test_anyflip_pilot_publisher.py"}
+               b"tests/test_anyflip_pilot_publisher.py",
+               b"deploy/staging/anyflip-reusable-stage-adapter.py",
+               b"tests/test_reusable_stage_adapter.py"}
 
 
 def need(ok):
@@ -50,7 +52,7 @@ def reviewed_delta(git, base, pair):
          == [base.encode(),REVIEWED_BASE.encode()])
     rows = git("diff-tree","--no-commit-id","--raw","-r","-z","--no-renames",
                "--no-abbrev",REVIEWED_BASE,base,"--").split(b"\0")
-    need(len(rows) == 7 and not rows[-1] and set(rows[1:-1:2]) == GUARD_PATHS)
+    need(len(rows) == 1 + 2 * len(GUARD_PATHS) and not rows[-1] and set(rows[1:-1:2]) == GUARD_PATHS)
     need(all(re.fullmatch(rb":100644 100644 [0-9a-f]{40} [0-9a-f]{40} M", x)
              for x in rows[:-1:2]))
     need(pair == REVIEWED_BLOBS)

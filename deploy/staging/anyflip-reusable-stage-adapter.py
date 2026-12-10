@@ -1040,14 +1040,23 @@ def _bounded_candidate(policy_raw, parent_raw, companion_raw, attempt_raw, resol
                      and pe <= ps + timedelta(days=30)
                      and ce <= cs + timedelta(days=30) and end <= start + timedelta(days=30))
     enrollment = comp["pending"].get("anyflip")
+    required = {"baseline", "bridge", "version", "anyflip_verifier"}
     _bounded_require(type(enrollment) is dict
-                     and set(enrollment) == {"baseline", "bridge", "version", "anyflip_verifier"}
+                     and set(enrollment) in (required, required | {"source", "tree"})
                      and enrollment["baseline"] == BOUNDED_BASELINE["source_commit"]
                      and enrollment["bridge"] == p["bridge"] and enrollment["version"] == p["version"]
                      and type(enrollment["anyflip_verifier"]) is str
                      and 0 < len(enrollment["anyflip_verifier"]) <= 512
                      and Path(enrollment["anyflip_verifier"]).is_absolute()
                      and ".." not in Path(enrollment["anyflip_verifier"]).parts)
+    # The shared intake verifies the complete tree against main before recording
+    # custody. Bind that root-owned enrollment through authority_digest and
+    # require the same source in custody, receipt and the native archive.
+    exact_source = enrollment.get("source")
+    if "source" in enrollment:
+        _bounded_require(all(type(enrollment[k]) is str
+                             and re.fullmatch(r"[0-9a-f]{40}", enrollment[k])
+                             and enrollment[k] != "0" * 40 for k in ("source", "tree")))
     _bounded_require(set(resolved) == {"kind", "authority_digest", "pins", "deployment_executed"}
                      and resolved["kind"] == "rcat.stage.l3.bounded-custody.v1"
                      and resolved["authority_digest"] == p["authority_digest"]
@@ -1059,6 +1068,7 @@ def _bounded_candidate(policy_raw, parent_raw, companion_raw, attempt_raw, resol
                      and pin["anyflip_verifier"] == enrollment["anyflip_verifier"]
                      and type(pin["source"]) is str and re.fullmatch(r"[0-9a-f]{40}", pin["source"])
                      and pin["source"] not in ("0" * 40, p["bridge"], BOUNDED_BASELINE["source_commit"])
+                     and (exact_source is None or pin["source"] == exact_source)
                      and all(type(pin[k]) is int and pin[k] > 0 for k in ("run_id", "artifact_id"))
                      and all(type(pin[k]) is str and DIGEST.fullmatch(pin[k])
                              and pin[k] != "sha256:" + "0" * 64
