@@ -59,12 +59,12 @@ class ReviewedColorTests(unittest.TestCase):
         return ("diff-tree","--no-commit-id","--raw","-r","-z","--no-renames",
                 "--no-abbrev",a,b,"--")
 
-    def call(self, env=None, event=None):
+    def call(self, env=None, event=None, api=None):
         from hashlib import sha256
         from unittest.mock import patch
         pins = tuple(sha256(x).hexdigest() for x in (self.old,self.new))
         with patch.object(guard,"REVIEWED_SHA256",pins):
-            return guard.validate(env or self.env,event or self.event,lambda *args:self.calls[args],self.now)
+            return guard.validate(env or self.env,event or self.event,lambda *args:self.calls[args],self.now,api)
 
     def test_exact_enrolled_commit_with_exact_paths_passes(self):
         self.call()
@@ -105,3 +105,65 @@ class ReviewedColorTests(unittest.TestCase):
         self.calls[("cat-file","blob",self.ids[1].decode())] += b"x"
         with self.assertRaises(ValueError):
             self.call()
+
+    def test_exact_squash_checks_github_merge_and_tree_without_pid_or_token(self):
+        head, tree = "d"*40, "e"*40
+        env = dict(self.env, PILOT_REVIEWED_SOURCE="", PILOT_REVIEWED_PR_HEAD=head,
+                   PILOT_REVIEWED_PR_TREE=tree)
+        self.calls["rev-parse", self.source + "^{tree}"] = tree.encode()
+        repo = {"id":guard.REPOSITORY_ID,"full_name":guard.REPOSITORY,"private":False}
+        pr = dict(number=153, state="closed", merged=True, draft=False,
+                  merge_commit_sha=self.source, merged_by={"id":guard.OWNER_ID},
+                  merged_at="2026-12-10T03:59:00Z",
+                  head={"sha":head,"repo":repo}, base={"ref":"main","repo":repo})
+        rows = {"/pulls/153":pr, "/git/ref/heads/main":{"object":{"sha":self.source}},
+                "/git/commits/"+head:{"sha":head,"tree":{"sha":tree}}}
+        self.assertNotEqual(head, self.source)
+        self.assertEqual(self.call(env=env, api=rows.__getitem__), "merged-pr")
+        for changes in (
+            {"PILOT_REVIEWED_PR_HEAD":""}, {"PILOT_REVIEWED_PR_TREE":""},
+            {"PILOT_REVIEWED_SOURCE":self.source},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.call(env=dict(env, **changes), api=rows.__getitem__)
+        for changes in (
+            {"number":154}, {"merged":False}, {"draft":True}, {"merged_by":{"id":1}},
+            {"merge_commit_sha":head}, {"merged_at":"2026-12-09T00:00:00Z"},
+            {"head":dict(pr["head"], sha=self.source)}, {"base":dict(pr["base"], ref="other")},
+            {"head":dict(pr["head"], repo=dict(repo,id=1))},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.call(env=env, api=dict(rows, **{"/pulls/153":dict(pr, **changes)}).__getitem__)
+        for path, row in (
+            ("/git/ref/heads/main",{"object":{"sha":head}}),
+            ("/git/commits/"+head,{"sha":head,"tree":{"sha":head}}),
+        ):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.call(env=env, api=dict(rows, **{path:row}).__getitem__)
+        self.calls["rev-parse", self.source + "^{tree}"] = head.encode()
+        with self.assertRaises(ValueError):
+            self.call(env=env, api=rows.__getitem__)
+
+    def test_required_ci_binds_exact_source_and_both_jobs(self):
+        row = dict(head_sha=self.source, head_branch="main", event="push",
+                   workflow_id=guard.CI_ID, id=1, run_attempt=1,
+                   repository={"id":guard.REPOSITORY_ID},
+                   head_repository={"id":guard.REPOSITORY_ID},
+                   status="completed", conclusion="success")
+        jobs = [dict(name=n, head_sha=self.source, run_id=1,
+                     status="completed",conclusion="success") for n in sorted(guard.CI_JOBS)]
+        def api(rows, checks):
+            return lambda path: (dict(total_count=len(rows),workflow_runs=rows)
+                                  if "/workflows/" in path
+                                  else dict(total_count=len(checks),jobs=checks))
+        self.assertTrue(guard.required_push_ci(self.source, api([row],jobs)))
+        self.assertFalse(guard.required_push_ci(self.source, api([],jobs)))
+        self.assertFalse(guard.required_push_ci(self.source, api([dict(row,status="in_progress")],jobs)))
+        for runs, checks in (
+            ([dict(row,run_attempt=2)],jobs), ([dict(row,head_sha=self.base)],jobs),
+            ([dict(row,conclusion="failure")],jobs), ([row,row],jobs),
+            ([row],jobs[:1]), ([row],[dict(jobs[0],head_sha=self.base),jobs[1]]),
+            ([row],[dict(jobs[0],conclusion="skipped"),jobs[1]]),
+        ):
+            with self.subTest(runs=runs,checks=checks), self.assertRaises(ValueError):
+                guard.required_push_ci(self.source, api(runs,checks))
