@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Proposed one-base, one-radius-token signed candidate publisher guard."""
+"""One-base publisher; separately pinned reviewed AnyFlip #153 CSS candidate."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,18 @@ from datetime import datetime, timedelta, timezone
 
 PATH = b"frontend/src/app.css"
 TOKEN = re.compile(rb"  --radius: (0\.[0-9]{1,3}|1(?:\.0{1,3})?)rem;\n")
+
+
+# AnyFlip #153 exact reviewed before/after bytes; no generic color mode.
+REVIEWED_BASE = "1c1878362add5646991948c867adcbecdbe95a26"
+REVIEWED_BLOBS = (b"dd1ac1e5db5d7021c789cd0ab6faed94cbd71865",
+                  b"133dcb56651df0702df31e91d5692da482b6ee1e")
+REVIEWED_SHA256 = ("52d12a12e1116b4a6869716014a7edd6b79d3ab351113b53924c631ba4920be7",
+                   "8b1da32ca5e9c5fd472f579873efd49d1e4d4692627b31cf6219d1ba7c1f17a4")
+GUARD_PATHS = {b".github/workflows/release.yml", b"scripts/anyflip-pilot-publisher.py",
+               b"tests/test_anyflip_pilot_publisher.py",
+               b"deploy/staging/anyflip-reusable-stage-adapter.py",
+               b"tests/test_reusable_stage_adapter.py"}
 
 
 def need(ok):
@@ -31,7 +44,104 @@ def delta(old, new):
     need(before is not None and after is not None and 0.5 <= float(after[1]) <= 1.0)
 
 
-def validate(env, event, git, now):
+def reviewed_delta(git, base, pair):
+    # The pre-existing trusted workflow must be reviewed and merged first.
+    # The new enrolled base may only be one control-only child of #153's
+    # original parent; the final product commit remains a single CSS child.
+    need(git("rev-list","--parents","-n","1",base).split()
+         == [base.encode(),REVIEWED_BASE.encode()])
+    rows = git("diff-tree","--no-commit-id","--raw","-r","-z","--no-renames",
+               "--no-abbrev",REVIEWED_BASE,base,"--").split(b"\0")
+    need(len(rows) == 1 + 2 * len(GUARD_PATHS) and not rows[-1] and set(rows[1:-1:2]) == GUARD_PATHS)
+    need(all(re.fullmatch(rb":100644 100644 [0-9a-f]{40} [0-9a-f]{40} M", x)
+             for x in rows[:-1:2]))
+    need(pair == REVIEWED_BLOBS)
+    data = [git("cat-file","blob",oid.decode()) for oid in pair]
+    need(all(0 < len(x) <= 65536 for x in data)
+         and tuple(hashlib.sha256(x).hexdigest() for x in data) == REVIEWED_SHA256)
+
+
+REPOSITORY = "yiwssx/anyflip-downloader"
+REPOSITORY_ID = 1426390606
+OWNER_ID = 48784420
+REVIEWED_PR = 153
+CI_ID = 393061502
+CI_JOBS = {"build", "Docker Compose smoke test"}
+OID = re.compile(r"[0-9a-f]{40}")
+
+
+def api_get(path):
+    # Public pinned repository metadata only; no new token or permissions.
+    from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    opener = build_opener(NoRedirect())
+    with opener.open(Request("https://api.github.com/repos/" + REPOSITORY + path,
+                             headers={"Accept": "application/vnd.github+json",
+                                      "X-GitHub-Api-Version": "2022-11-28",
+                                      "User-Agent": "rcat-anyflip-exact-publication"}),
+                     timeout=12) as reply:
+        data = reply.read(2097153)
+    need(0 < len(data) <= 2097152)
+    return json.loads(data)
+
+
+def reviewed_merge(env, source, start, now, git, api):
+    approved_head = env.get("PILOT_REVIEWED_PR_HEAD", "")
+    approved_tree = env.get("PILOT_REVIEWED_PR_TREE", "")
+    need(OID.fullmatch(approved_head) and OID.fullmatch(approved_tree)
+         and all(x != "0" * 40 for x in (approved_head, approved_tree))
+         and not env.get("PILOT_REVIEWED_SOURCE", "") and api is not None)
+    pr = api("/pulls/" + str(REVIEWED_PR))
+    need(pr.get("number") == REVIEWED_PR and pr.get("state") == "closed"
+         and pr.get("merged") is True and pr.get("draft") is False
+         and pr.get("merge_commit_sha") == source
+         and (pr.get("merged_by") or {}).get("id") == OWNER_ID
+         and start <= utc(pr.get("merged_at")) <= now)
+    head, base = pr.get("head") or {}, pr.get("base") or {}
+    need(head.get("sha") == approved_head and base.get("ref") == "main"
+         and all((ref.get("repo") or {}).get("id") == REPOSITORY_ID
+                 and (ref.get("repo") or {}).get("full_name") == REPOSITORY
+                 and (ref.get("repo") or {}).get("private") is False
+                 for ref in (head, base)))
+    reviewed = api("/git/commits/" + approved_head)
+    need(reviewed.get("sha") == approved_head
+         and (reviewed.get("tree") or {}).get("sha") == approved_tree)
+    need(git("rev-parse", source + "^{tree}").strip() == approved_tree.encode())
+    need(api("/git/ref/heads/main")["object"]["sha"] == source)
+
+
+def required_push_ci(source, api):
+    data = api("/actions/workflows/" + str(CI_ID) + "/runs?head_sha=" + source
+               + "&branch=main&event=push&per_page=5")
+    rows = data["workflow_runs"]
+    need(type(rows) is list and data["total_count"] == len(rows) <= 1)
+    if not rows:
+        return False
+    r = rows[0]
+    need(r["head_sha"] == source and r["head_branch"] == "main" and r["event"] == "push"
+         and r["workflow_id"] == CI_ID and type(r["id"]) is int and r["id"] > 0
+         and r["run_attempt"] == 1
+         and all(r[k]["id"] == REPOSITORY_ID for k in ("repository", "head_repository")))
+    if r["status"] != "completed":
+        return False
+    need(r["conclusion"] == "success")
+    response = api("/actions/runs/" + str(r["id"]) + "/jobs?filter=latest&per_page=30")
+    jobs = response["jobs"]
+    need(type(jobs) is list and response["total_count"] == len(jobs) <= 30)
+    for name in CI_JOBS:
+        matches = [job for job in jobs if job["name"] == name]
+        need(len(matches) == 1)
+        job = matches[0]
+        need(job["run_id"] == r["id"] and job["head_sha"] == source
+             and job["status"] == "completed" and job["conclusion"] == "success")
+    return True
+
+
+def validate(env, event, git, now, api=None):
     base, source = env.get("PILOT_BASE",""), env.get("GITHUB_SHA","")
     start, end = utc(env.get("PILOT_ISSUED_AT")), utc(env.get("PILOT_EXPIRES_AT"))
     need(start <= now < end <= start + timedelta(days=30))
@@ -51,7 +161,16 @@ def validate(env, event, git, now):
     need(len(raw)==3 and raw[1]==PATH and raw[2]==b"")
     pair=re.fullmatch(rb":100644 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) M",raw[0])
     need(pair is not None and pair[1]!=pair[2])
-    delta(*(git("cat-file","blob",oid.decode()) for oid in pair.groups()))
+    reviewed = env.get("PILOT_REVIEWED_SOURCE","")
+    if any(env.get(k, "") for k in ("PILOT_REVIEWED_PR_HEAD", "PILOT_REVIEWED_PR_TREE")):
+        reviewed_merge(env, source, start, now, git, api)
+        reviewed_delta(git, base, pair.groups())
+        return "merged-pr"
+    if reviewed:
+        need(reviewed == source)
+        reviewed_delta(git, base, pair.groups())
+    else:
+        delta(*(git("cat-file","blob",oid.decode()) for oid in pair.groups()))
 
 
 if __name__=="__main__":
@@ -62,5 +181,12 @@ if __name__=="__main__":
         result=subprocess.run(["git","--no-replace-objects",*args],stdout=subprocess.PIPE,check=True,timeout=20)
         need(len(result.stdout)<=65536)
         return result.stdout
-    validate(os.environ,json.loads(raw),git,datetime.now(timezone.utc))
+    mode = validate(os.environ, json.loads(raw), git, datetime.now(timezone.utc), api_get)
+    if mode == "merged-pr":
+        import time
+        deadline = time.monotonic() + 480
+        while not required_push_ci(os.environ["GITHUB_SHA"], api_get):
+            need(time.monotonic() < deadline)
+            time.sleep(30)
+        validate(os.environ, json.loads(raw), git, datetime.now(timezone.utc), api_get)
     print("ANYFLIP_BOUNDED_PUBLISHER=PASS")
