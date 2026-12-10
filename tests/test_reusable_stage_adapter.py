@@ -450,6 +450,39 @@ class BoundedCustodyTests(unittest.TestCase):
         self.assertNotIn("github_comment_id", result)
         self.assertNotIn("staging_execution_enabled", result)
 
+    def exact_fixture(self, fields):
+        rows, machine, now, raw = self.fixture()
+        policy, _, companion, attempt, resolved, _ = rows
+        companion["pending"]["anyflip"].update(fields)
+        authority = adapter._bounded_hash(raw(companion))
+        for obj in (policy, attempt, resolved):
+            obj["authority_digest"] = authority
+        return rows, machine, now, raw
+
+    def test_exact_companion_binds_source_to_independent_custody(self):
+        rows, machine, now, raw = self.exact_fixture({"source": "c" * 40, "tree": "e" * 40})
+        result = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+        self.assertEqual(result["source_commit"], "c" * 40)
+        self.assertNotIn("execution_authorized", result)
+
+        # A complete, otherwise consistent receipt for another signed source
+        # must not unlock the native transaction under this enrollment.
+        _, _, _, attempt, resolved, receipt = rows
+        attempt["source"] = resolved["pins"]["source"] = receipt["source"] = "d" * 40
+        receipt["pins_digest"] = adapter._digest(resolved["pins"])
+        with self.assertRaises(adapter.RotationRefused):
+            adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+
+    def test_malformed_or_partial_exact_enrollment_fails_closed(self):
+        for fields in ({"source": "c" * 40}, {"tree": "e" * 40},
+                       {"source": None, "tree": "e" * 40},
+                       {"source": "c" * 40, "tree": "0" * 40},
+                       {"source": "c" * 40, "tree": "E" * 40},
+                       {"source": "c" * 40, "tree": "e" * 40, "other": False}):
+            with self.subTest(fields=fields), self.assertRaises(adapter.RotationRefused):
+                rows, machine, now, raw = self.exact_fixture(fields)
+                adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)
+
     def test_changed_policy_custody_replay_and_event_refuse(self):
         changes = [(0, "enabled", False), (0, "machine_id", "e" * 32),
                    (0, "baseline", {}), (0, "expires_at", "2026-12-10T00:00:00Z"),
