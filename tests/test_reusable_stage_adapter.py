@@ -409,6 +409,49 @@ class SwitchTests(unittest.TestCase):
 
 class BoundedCustodyTests(unittest.TestCase):
     """Only synthetic objects and mocked read-only native checks; no Host."""
+    def test_successors_require_linked_native_and_independent_results(self):
+        files={}
+        tip=adapter.ANCHOR
+        with patch.object(adapter,"_read",side_effect=files.__getitem__), \
+             patch.object(adapter,"_protected_dir"), \
+             patch.object(os.path,"lexists",side_effect=files.__contains__):
+            for i,c in enumerate("abc",118):
+                before=tip
+                version="v0.2.0-rc."+str(i)
+                tip=dict(filename="anyflip-web_"+version+"_linux_amd64.docker.tar",
+                         source_commit=c*40,image_id="sha256:"+c*64,archive_digest="sha256:"+c*64)
+                prefix="anyflip-bounded-"+before["source_commit"]
+                slot=adapter.SLOT.parent/(prefix+"-"+tip["source_commit"])
+                marker=adapter.BOUNDED_POLICY.with_name(prefix+".native-attempt.json")
+                pair={"schema_version":1,"kind":"rcat.anyflip.stage.rotation_inputs",
+                      "application":adapter.APP,"environment":"staging","from":before,"to":tip}
+                files[slot/"inputs"/"rotation.json"]=pair
+                reservation={"kind":"rcat.anyflip.stage.bounded-native-attempt.v1",
+                     "candidate":dict(tip,version=version,execution_authorized=True),
+                     "rotation_inputs_sha256":adapter._digest(pair),
+                     "generation":{"slot":str(slot),"reservation":str(marker),
+                                   "rotation_inputs_sha256":adapter._digest(pair)}}
+                files[marker]=reservation
+                result={"kind":"rcat.anyflip.stage.bounded-native-result.v1",
+                        "status":"stage_rotation_passed","source_commit":tip["source_commit"],
+                        "image_id":tip["image_id"],"reservation_sha256":adapter._digest(reservation),
+                        "running_identity_verified":True,"health_verified":True,
+                        "production_execution_enabled":False,"independent_runtime_verification":False,
+                        "prior_idle_verified":False,"prior_in_memory_work":"unknown"}
+                files[marker.with_name(prefix+".native-result.json")]=result
+                self.assertEqual(adapter._accepted_baseline()[0],before)
+                ack={"comment_id":i,"receipt":dict(result,independent_runtime_verification=True,
+                     stage_app_actor_id=354878936,target="anyflip-downloader")}
+                files[marker.with_name(prefix+".accepted.json")]=ack
+                self.assertEqual(adapter._accepted_baseline()[:2],(tip,slot))
+            ack["comment_id"]=118
+            with self.assertRaises(adapter.RotationRefused):
+                adapter._accepted_baseline()
+            ack["comment_id"]=120
+            result["health_verified"]=False
+            with self.assertRaises(adapter.RotationRefused):
+                adapter._accepted_baseline()
+
     def fixture(self):
         now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
         window = {"issued_at": "2026-12-08T00:00:00Z", "expires_at": "2026-12-09T00:00:00Z"}

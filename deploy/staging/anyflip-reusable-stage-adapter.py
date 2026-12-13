@@ -950,6 +950,70 @@ BOUNDED_PREFIX = "anyflip-bounded-" + BOUNDED_BASELINE["source_commit"]
 BOUNDED_COLD_KIND = "rcat.anyflip.stage.bounded-stopped-rotation.v2"
 
 
+SUCCESSOR_CONTRACT = True
+ANCHOR = dict(BOUNDED_BASELINE)
+ANCHOR_SLOT = SLOT
+
+
+def _rc_number(entry):
+    version = re.fullmatch(r"anyflip-web_v0[.]2[.]0-rc[.]([1-9][0-9]{0,8})_linux_amd64[.]docker[.]tar",
+                           entry["filename"])
+    _bounded_require(version is not None)
+    return int(version[1])
+
+
+def _accepted_baseline():
+    """Follow protected, independently reported results only. Never infer success from a slot."""
+    entry, slot = ANCHOR, ANCHOR_SLOT
+    seen, reports = {entry["source_commit"]}, set()
+    _protected_dir(BOUNDED_POLICY.parent, private=True)
+    while True:
+        prefix = "anyflip-bounded-" + entry["source_commit"]
+        accepted = BOUNDED_POLICY.with_name(prefix + ".accepted.json")
+        if not os.path.lexists(accepted):
+            return entry, slot, prefix
+        marker = accepted.with_name(prefix + ".native-attempt.json")
+        reservation = _read(marker)
+        result = _read(accepted.with_name(prefix + ".native-result.json"))
+        ack = _read(accepted)
+        candidate = reservation["candidate"]
+        source = candidate["source_commit"]
+        _bounded_require(reservation["kind"] == "rcat.anyflip.stage.bounded-native-attempt.v1"
+                         and candidate["execution_authorized"] is True
+                         and re.fullmatch(r"[0-9a-f]{40}", source)
+                         and source != "0"*40 and source not in seen
+                         and result["kind"] == "rcat.anyflip.stage.bounded-native-result.v1"
+                         and result["reservation_sha256"] == _digest(reservation)
+                         and result["status"] == "stage_rotation_passed"
+                         and result["source_commit"] == source and result["image_id"] == candidate["image_id"]
+                         and result["running_identity_verified"] is True and result["health_verified"] is True
+                         and result["production_execution_enabled"] is False
+                         and result["independent_runtime_verification"] is False
+                         and result["prior_idle_verified"] is False and result["prior_in_memory_work"] == "unknown"
+                         and set(ack) == {"comment_id", "receipt"} and type(ack["comment_id"]) is int
+                         and ack["comment_id"] > 0 and ack["comment_id"] not in reports
+                         and _digest(ack["receipt"]) == _digest(dict(result, independent_runtime_verification=True,
+                             stage_app_actor_id=354878936, target="anyflip-downloader")))
+        slot = ANCHOR_SLOT.parent / (prefix + "-" + source)
+        gen = reservation["generation"]
+        _bounded_require(gen["slot"] == str(slot) and gen["reservation"] == str(marker))
+        _protected_dir(slot, private=True)
+        _protected_dir(slot / "inputs", private=True)
+        pair = _read(slot / "inputs/rotation.json")
+        after = {"filename": "anyflip-web_" + candidate["version"] + "_linux_amd64.docker.tar",
+                 "source_commit": source, "archive_digest": candidate["archive_digest"],
+                 "image_id": candidate["image_id"]}
+        _bounded_require(_rc_number(after) > _rc_number(entry)
+                         and all(re.fullmatch(r"sha256:[0-9a-f]{64}", after[k]) and after[k] != entry[k]
+                                 for k in ("archive_digest","image_id"))
+                         and pair == {"schema_version": 1, "kind": "rcat.anyflip.stage.rotation_inputs",
+                                      "application": APP, "environment": "staging", "from": entry, "to": after}
+                         and _digest(pair) == reservation["rotation_inputs_sha256"] == gen["rotation_inputs_sha256"])
+        reports.add(ack["comment_id"])
+        seen.add(source)
+        entry = after
+
+
 def _bounded_require(condition):
     if not condition:
         raise RotationRefused("bounded AnyFlip policy or custody differs")
@@ -1019,10 +1083,11 @@ def _bounded_candidate(policy_raw, parent_raw, companion_raw, attempt_raw, resol
                      and machine_id != "0" * 32 and p["baseline"] == BOUNDED_BASELINE
                      and p["maintenance"] == MAINTENANCE
                      and type(p["bridge"]) is str and re.fullmatch(r"[0-9a-f]{40}", p["bridge"])
-                     and p["bridge"] not in ("0" * 40, BOUNDED_BASELINE["source_commit"])
+                     and p["bridge"] != "0" * 40
+                     and (p["bridge"] == BOUNDED_BASELINE["source_commit"]) == (BOUNDED_BASELINE != ANCHOR)
                      and type(p["version"]) is str
                      and re.fullmatch(r"v0[.]2[.]0-rc[.][1-9][0-9]{0,8}", p["version"])
-                     and int(p["version"].rsplit(".", 1)[1]) > 117
+                     and int(p["version"].rsplit(".", 1)[1]) > _rc_number(BOUNDED_BASELINE)
                      and p["authority_digest"] == _bounded_hash(companion_raw))
     _bounded_require(set(parent) == {"kind", "enabled", "issued_at", "expires_at", "pending"}
                      and parent["kind"] == "rcat.stage.l3.intake.v1" and parent["enabled"] is True
@@ -1052,6 +1117,9 @@ def _bounded_candidate(policy_raw, parent_raw, companion_raw, attempt_raw, resol
     # The shared intake verifies the complete tree against main before recording
     # custody. Bind that root-owned enrollment through authority_digest and
     # require the same source in custody, receipt and the native archive.
+    if BOUNDED_BASELINE != ANCHOR:
+        _bounded_require("source" in enrollment and p["kind"] == BOUNDED_COLD_KIND
+                         and p.get("execution_authorized") is True)
     exact_source = enrollment.get("source")
     if "source" in enrollment:
         _bounded_require(all(type(enrollment[k]) is str
@@ -1135,6 +1203,7 @@ def _bounded_signed_pair(candidate, verifier):
     inputs = SLOT / "inputs"
     _protected_dir(inputs, private=True)
     before = dict(BOUNDED_BASELINE)
+    prior_event = "workflow_dispatch" if before == ANCHOR else "push"
     after = {"filename": "anyflip-web_" + candidate["version"] + "_linux_amd64.docker.tar",
              "source_commit": candidate["source_commit"], "archive_digest": candidate["archive_digest"],
              "image_id": candidate["image_id"]}
@@ -1150,7 +1219,7 @@ def _bounded_signed_pair(candidate, verifier):
     raw = _bounded_raw(bundle, limit=1024 ** 2)
     result = verifier.archive_verifier.verify_archive(
         archive, before["source_commit"], before["archive_digest"], before["image_id"],
-        require_svelte_only=True, protected_offline_bundle=bundle, expected_event="workflow_dispatch")
+        require_svelte_only=True, protected_offline_bundle=bundle, expected_event=prior_event)
     _bounded_require(result == {"status": "signed_staging_archive_verified",
         "source_commit": before["source_commit"], "archive_digest": before["archive_digest"],
         "image_id": before["image_id"], "production_execution_enabled": False,
@@ -1164,7 +1233,7 @@ def _bounded_signed_pair(candidate, verifier):
             "environment": "staging", "from": before, "to": after}
     return {"rotation_inputs": pair, "rotation_inputs_sha256": _digest(pair),
             "baseline_bundle_digest": _bounded_hash(raw),
-            "publication_events": {"from": "workflow_dispatch", "to": "push"}}
+            "publication_events": {"from": prior_event, "to": "push"}}
 
 
 def _bounded_cold_snapshot(fixed, candidate):
@@ -1270,6 +1339,7 @@ def _bounded_preflight_locked(helpers):
         _idle(fixed)
         _bounded_require(_stage(fixed, [BOUNDED_BASELINE]) == stage)
     def recheck(reservation=None, *, stopped=True):
+        _bounded_require(_accepted_baseline() == (BOUNDED_BASELINE, SLOT, BOUNDED_PREFIX))
         _bounded_require((not os.path.lexists(marker) if reservation is None
                           else _read(marker) == reservation)
                          and not os.path.lexists(result_path)

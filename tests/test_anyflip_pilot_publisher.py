@@ -11,6 +11,10 @@ class PilotTokenTests(unittest.TestCase):
     def test_exact_radius(self):
         guard.delta(b":root {\n  --radius: 0.875rem;\n}\n",b":root {\n  --radius: 0.9rem;\n}\n")
 
+    def test_format_only_refused(self):
+        with self.assertRaises(ValueError):
+            guard.delta(b"  --radius: 0.9rem;\n",b"  --radius: 0.90rem;\n")
+
     def test_other_changes_refused(self):
         old=b":root {\n  --radius: 0.875rem;\n}\n"
         for new in (old,b":root {\n  --radius: 0.1rem;\n}\n",

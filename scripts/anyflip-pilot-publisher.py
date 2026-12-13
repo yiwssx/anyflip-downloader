@@ -39,9 +39,10 @@ def delta(old, new):
     a, b = old.splitlines(keepends=True), new.splitlines(keepends=True)
     need(len(a) == len(b))
     changes = [(x,y) for x,y in zip(a,b) if x != y]
-    need(len(changes) == 1 and sum(TOKEN.fullmatch(x) is not None for x in a) == 1)
+    need(len(changes) == 1 and old.count(b"--radius:") == 1)
     before, after = (TOKEN.fullmatch(x) for x in changes[0])
-    need(before is not None and after is not None and 0.5 <= float(after[1]) <= 1.0)
+    need(before is not None and after is not None and 0.5 <= float(after[1]) <= 1.0
+         and float(before[1]) != float(after[1]))
 
 
 def reviewed_delta(git, base, pair):
@@ -182,7 +183,7 @@ if __name__=="__main__":
         need(len(result.stdout)<=65536)
         return result.stdout
     mode = validate(os.environ, json.loads(raw), git, datetime.now(timezone.utc), api_get)
-    if mode == "merged-pr":
+    if mode == "merged-pr" or not os.environ.get("PILOT_REVIEWED_SOURCE", ""):
         import time
         deadline = time.monotonic() + 480
         while not required_push_ci(os.environ["GITHUB_SHA"], api_get):
