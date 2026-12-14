@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-base publisher; separately pinned reviewed AnyFlip #153 CSS candidate."""
+"""Bounded AnyFlip publisher with separate exact and reviewed-main modes."""
 import hashlib
 import json
 import os
@@ -39,9 +39,10 @@ def delta(old, new):
     a, b = old.splitlines(keepends=True), new.splitlines(keepends=True)
     need(len(a) == len(b))
     changes = [(x,y) for x,y in zip(a,b) if x != y]
-    need(len(changes) == 1 and sum(TOKEN.fullmatch(x) is not None for x in a) == 1)
+    need(len(changes) == 1 and old.count(b"--radius:") == 1)
     before, after = (TOKEN.fullmatch(x) for x in changes[0])
-    need(before is not None and after is not None and 0.5 <= float(after[1]) <= 1.0)
+    need(before is not None and after is not None and 0.5 <= float(after[1]) <= 1.0
+         and float(before[1]) != float(after[1]))
 
 
 def reviewed_delta(git, base, pair):
@@ -89,14 +90,42 @@ def api_get(path):
     return json.loads(data)
 
 
-def reviewed_merge(env, source, start, now, git, api):
+def reviewed_main(anchor, base, source, start, now, git, api):
+    """Explicit opt-in only. Check every edge since the approved main anchor."""
+    need(all(OID.fullmatch(v) and v != "0"*40 for v in (anchor, base, source)))
+    history = git("rev-list", "--reverse", "--parents", anchor+".."+source).splitlines()
+    previous = anchor
+    for line in history:
+        edge = line.split()
+        need(len(edge) == 2 and edge[1] == previous.encode())
+        child = edge[0].decode("ascii")
+        need(OID.fullmatch(child) and child != previous)
+        rows = git("diff-tree", "--no-commit-id", "--raw", "-r", "-z",
+                   "--no-renames", "--no-abbrev", previous, child, "--").split(b"\0")
+        need(len(rows) == 3 and rows[1:] == [PATH, b""])
+        pair = re.fullmatch(rb":100644 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) M", rows[0])
+        need(pair is not None and pair[1] != pair[2])
+        delta(*(git("cat-file", "blob", oid.decode()) for oid in pair.groups()))
+        matches = api("/commits/"+child+"/pulls?per_page=100")
+        need(type(matches) is list and len(matches) == 1)
+        number = matches[0]["number"]
+        need(type(number) is int and number > 0)
+        pins = dict(PILOT_REVIEWED_PR_HEAD=matches[0]["head"]["sha"],
+                    PILOT_REVIEWED_PR_TREE=git("rev-parse", child+"^{tree}").strip().decode("ascii"))
+        reviewed_merge(pins, child, start, now, git, api, number=number, current=source)
+        previous = child
+    need(history and history[-1].split() == [source.encode(), base.encode()])
+    return len(history)
+
+
+def reviewed_merge(env, source, start, now, git, api, *, number=REVIEWED_PR, current=None):
     approved_head = env.get("PILOT_REVIEWED_PR_HEAD", "")
     approved_tree = env.get("PILOT_REVIEWED_PR_TREE", "")
     need(OID.fullmatch(approved_head) and OID.fullmatch(approved_tree)
          and all(x != "0" * 40 for x in (approved_head, approved_tree))
          and not env.get("PILOT_REVIEWED_SOURCE", "") and api is not None)
-    pr = api("/pulls/" + str(REVIEWED_PR))
-    need(pr.get("number") == REVIEWED_PR and pr.get("state") == "closed"
+    pr = api("/pulls/" + str(number))
+    need(pr.get("number") == number and pr.get("state") == "closed"
          and pr.get("merged") is True and pr.get("draft") is False
          and pr.get("merge_commit_sha") == source
          and (pr.get("merged_by") or {}).get("id") == OWNER_ID
@@ -111,7 +140,7 @@ def reviewed_merge(env, source, start, now, git, api):
     need(reviewed.get("sha") == approved_head
          and (reviewed.get("tree") or {}).get("sha") == approved_tree)
     need(git("rev-parse", source + "^{tree}").strip() == approved_tree.encode())
-    need(api("/git/ref/heads/main")["object"]["sha"] == source)
+    need(api("/git/ref/heads/main")["object"]["sha"] == (current or source))
 
 
 def required_push_ci(source, api):
@@ -143,6 +172,9 @@ def required_push_ci(source, api):
 
 def validate(env, event, git, now, api=None):
     base, source = env.get("PILOT_BASE",""), env.get("GITHUB_SHA","")
+    recurring = base.startswith("reviewed-main:")
+    if recurring:
+        anchor, base = base.split(":", 1)[1], event["before"]
     start, end = utc(env.get("PILOT_ISSUED_AT")), utc(env.get("PILOT_EXPIRES_AT"))
     need(start <= now < end <= start + timedelta(days=30))
     need(all(re.fullmatch(r"[0-9a-f]{40}", x) for x in (base,source)) and base != source)
@@ -161,6 +193,12 @@ def validate(env, event, git, now, api=None):
     need(len(raw)==3 and raw[1]==PATH and raw[2]==b"")
     pair=re.fullmatch(rb":100644 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) M",raw[0])
     need(pair is not None and pair[1]!=pair[2])
+    if recurring:
+        need(not any(env.get(k) for k in ('PILOT_REVIEWED_SOURCE', 'PILOT_REVIEWED_PR_HEAD', 'PILOT_REVIEWED_PR_TREE')))
+        depth = reviewed_main(anchor, base, source, start, now, git, api)
+        rc = int(version.rsplit(".", 1)[1]) + depth - 1
+        need(rc <= 999999999)
+        return "v0.2.0-rc." + str(rc)
     reviewed = env.get("PILOT_REVIEWED_SOURCE","")
     if any(env.get(k, "") for k in ("PILOT_REVIEWED_PR_HEAD", "PILOT_REVIEWED_PR_TREE")):
         reviewed_merge(env, source, start, now, git, api)
@@ -182,11 +220,14 @@ if __name__=="__main__":
         need(len(result.stdout)<=65536)
         return result.stdout
     mode = validate(os.environ, json.loads(raw), git, datetime.now(timezone.utc), api_get)
-    if mode == "merged-pr":
+    if mode == "merged-pr" or not os.environ.get("PILOT_REVIEWED_SOURCE", ""):
         import time
         deadline = time.monotonic() + 480
         while not required_push_ci(os.environ["GITHUB_SHA"], api_get):
             need(time.monotonic() < deadline)
             time.sleep(30)
-        validate(os.environ, json.loads(raw), git, datetime.now(timezone.utc), api_get)
+        need(validate(os.environ, json.loads(raw), git, datetime.now(timezone.utc), api_get) == mode)
+    version = mode if mode and mode.startswith("v0.2.0-rc.") else os.environ["CANDIDATE_VERSION"]
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
+        print("version=" + version, file=output)
     print("ANYFLIP_BOUNDED_PUBLISHER=PASS")
