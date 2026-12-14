@@ -106,19 +106,19 @@ def reviewed_main(anchor, base, source, start, now, git, api):
         pair = re.fullmatch(rb":100644 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) M", rows[0])
         need(pair is not None and pair[1] != pair[2])
         delta(*(git("cat-file", "blob", oid.decode()) for oid in pair.groups()))
+        matches = api("/commits/"+child+"/pulls?per_page=100")
+        need(type(matches) is list and len(matches) == 1)
+        number = matches[0]["number"]
+        need(type(number) is int and number > 0)
+        pins = dict(PILOT_REVIEWED_PR_HEAD=matches[0]["head"]["sha"],
+                    PILOT_REVIEWED_PR_TREE=git("rev-parse", child+"^{tree}").strip().decode("ascii"))
+        reviewed_merge(pins, child, start, now, git, api, number=number, current=source)
         previous = child
     need(history and history[-1].split() == [source.encode(), base.encode()])
-    matches = api("/commits/"+source+"/pulls?per_page=100")
-    need(type(matches) is list and len(matches) == 1)
-    number = matches[0]["number"]
-    need(type(number) is int and number > 0)
-    pins = dict(PILOT_REVIEWED_PR_HEAD=matches[0]["head"]["sha"],
-                PILOT_REVIEWED_PR_TREE=git("rev-parse", source+"^{tree}").strip().decode("ascii"))
-    reviewed_merge(pins, source, start, now, git, api, number=number)
     return len(history)
 
 
-def reviewed_merge(env, source, start, now, git, api, *, number=REVIEWED_PR):
+def reviewed_merge(env, source, start, now, git, api, *, number=REVIEWED_PR, current=None):
     approved_head = env.get("PILOT_REVIEWED_PR_HEAD", "")
     approved_tree = env.get("PILOT_REVIEWED_PR_TREE", "")
     need(OID.fullmatch(approved_head) and OID.fullmatch(approved_tree)
@@ -140,7 +140,7 @@ def reviewed_merge(env, source, start, now, git, api, *, number=REVIEWED_PR):
     need(reviewed.get("sha") == approved_head
          and (reviewed.get("tree") or {}).get("sha") == approved_tree)
     need(git("rev-parse", source + "^{tree}").strip() == approved_tree.encode())
-    need(api("/git/ref/heads/main")["object"]["sha"] == source)
+    need(api("/git/ref/heads/main")["object"]["sha"] == (current or source))
 
 
 def required_push_ci(source, api):

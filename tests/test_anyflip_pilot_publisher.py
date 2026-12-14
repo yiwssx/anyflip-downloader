@@ -186,7 +186,10 @@ class ReviewedMainTests(unittest.TestCase):
                   merged_at="2026-12-01T03:00:00Z", merged_by={"id":48784420},
                   head=dict(sha=head,repo=repo), base=dict(ref="main",repo=repo),
                   merge_commit_sha=source)
-        api = {"/commits/"+source+"/pulls?per_page=100":[pr], "/pulls/71":pr,
+        earlier = dict(pr,number=70,merge_commit_sha=prior,head=dict(sha="8"*40,repo=repo))
+        api = {"/commits/"+prior+"/pulls?per_page=100":[earlier], "/pulls/70":earlier,
+               "/git/commits/"+"8"*40:dict(sha="8"*40,tree=dict(sha=tree)),
+               "/commits/"+source+"/pulls?per_page=100":[pr], "/pulls/71":pr,
                "/git/commits/"+head:dict(sha=head,tree=dict(sha=tree)),
                "/git/ref/heads/main":dict(object=dict(sha=source))}
         def check(chain=history, change=rows):
@@ -204,6 +207,10 @@ class ReviewedMainTests(unittest.TestCase):
                     dict(chain=history.replace(anchor.encode(),head.encode()))):
             with self.assertRaises(ValueError):
                 check(**bad)
+        earlier["merged_by"]={"id":1}
+        with self.assertRaises(ValueError):
+            check()
+        earlier["merged_by"]=pr["merged_by"]
         pr["merged_by"]={"id":1}
         with self.assertRaises(ValueError):
             check()
