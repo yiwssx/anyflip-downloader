@@ -171,3 +171,39 @@ class ReviewedColorTests(unittest.TestCase):
         ):
             with self.subTest(runs=runs,checks=checks), self.assertRaises(ValueError):
                 guard.required_push_ci(self.source, api(runs,checks))
+
+
+class ReviewedMainTests(unittest.TestCase):
+    def test_two_releases_bind_history_and_owner_merge(self):
+        from datetime import datetime, timezone
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        anchor, prior, source, head, tree = (x*40 for x in "12345")
+        history = f"{prior} {anchor}\n{source} {prior}\n".encode()
+        rows = b":100644 100644 "+b"6"*40+b" "+b"7"*40+b" M\0"+guard.PATH+b"\0"
+        repo = dict(id=guard.REPOSITORY_ID, full_name=guard.REPOSITORY, private=False)
+        pr = dict(number=71, state="closed", merged=True, draft=False,
+                  merged_at="2026-12-01T03:00:00Z", merged_by={"id":48784420},
+                  head=dict(sha=head,repo=repo), base=dict(ref="main",repo=repo),
+                  merge_commit_sha=source)
+        api = {"/commits/"+source+"/pulls?per_page=100":[pr], "/pulls/71":pr,
+               "/git/commits/"+head:dict(sha=head,tree=dict(sha=tree)),
+               "/git/ref/heads/main":dict(object=dict(sha=source))}
+        def check(chain=history, change=rows):
+            def git(*args):
+                if args[0]=="rev-list":
+                    return chain
+                if args[0]=="rev-parse":
+                    return tree.encode()
+                if args[0]=="cat-file":
+                    return b"  --radius: 0.75rem;\n" if args[-1]=="6"*40 else b"  --radius: 0.8rem;\n"
+                return change
+            return guard.reviewed_main(anchor,prior,source,start,now,git,api.__getitem__)
+        self.assertEqual(check(),2)
+        for bad in (dict(chain=history.splitlines()[1]),dict(change=rows+rows),
+                    dict(chain=history.replace(anchor.encode(),head.encode()))):
+            with self.assertRaises(ValueError):
+                check(**bad)
+        pr["merged_by"]={"id":1}
+        with self.assertRaises(ValueError):
+            check()

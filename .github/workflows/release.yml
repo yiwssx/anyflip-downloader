@@ -23,7 +23,7 @@ permissions:
 jobs:
   candidate:
     name: Validate, attest and package candidate
-    # Automatic publication is separately enrolled, owner-only and one-base.
+    # Automatic publication is separately enrolled, owner-only and bounded.
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
@@ -31,7 +31,7 @@ jobs:
       github.actor == 'yiwssx' && github.triggering_actor == 'yiwssx' &&
       github.run_attempt == '1' && github.event.forced == false &&
       github.event.deleted == false && vars.RCAT_ANYFLIP_PILOT_ENABLED == 'true' &&
-      github.event.before == vars.RCAT_ANYFLIP_PILOT_BASE))
+      (github.event.before == vars.RCAT_ANYFLIP_PILOT_BASE || startsWith(vars.RCAT_ANYFLIP_PILOT_BASE, 'reviewed-main:'))))
     permissions:
       contents: read
       id-token: write
@@ -44,6 +44,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Check separately enrolled exact Staging source
+        id: approved
         if: github.event_name == 'push'
         env:
           PILOT_BASE: ${{ vars.RCAT_ANYFLIP_PILOT_BASE }}
@@ -59,7 +60,7 @@ jobs:
           go-version-file: go.mod
       - name: Validate version format
         env:
-          CANDIDATE_VERSION: ${{ github.event_name == 'push' && vars.RCAT_ANYFLIP_PILOT_VERSION || inputs.version }}
+          CANDIDATE_VERSION: ${{ github.event_name == 'push' && steps.approved.outputs.version || inputs.version }}
         shell: bash
         run: |
           [[ "$CANDIDATE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || {
@@ -79,7 +80,7 @@ jobs:
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
       - name: Package CLI release candidate
         env:
-          CANDIDATE_VERSION: ${{ github.event_name == 'push' && vars.RCAT_ANYFLIP_PILOT_VERSION || inputs.version }}
+          CANDIDATE_VERSION: ${{ github.event_name == 'push' && steps.approved.outputs.version || inputs.version }}
         shell: bash
         run: |
           set -euo pipefail
@@ -121,7 +122,7 @@ jobs:
       - name: Assemble and smoke-test source-bound Svelte-only Staging archive
         shell: bash
         env:
-          CANDIDATE_VERSION: ${{ github.event_name == 'push' && vars.RCAT_ANYFLIP_PILOT_VERSION || inputs.version }}
+          CANDIDATE_VERSION: ${{ github.event_name == 'push' && steps.approved.outputs.version || inputs.version }}
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
@@ -211,7 +212,7 @@ jobs:
       - name: Upload unapproved candidate assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: anyflip-candidate-${{ github.event_name == 'push' && vars.RCAT_ANYFLIP_PILOT_VERSION || inputs.version }}
+          name: anyflip-candidate-${{ github.event_name == 'push' && steps.approved.outputs.version || inputs.version }}
           path: dist/
           if-no-files-found: error
           retention-days: 14
