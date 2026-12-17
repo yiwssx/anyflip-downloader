@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
+import stat
 from pathlib import Path
 import tempfile
 import types
@@ -405,6 +406,209 @@ class SwitchTests(unittest.TestCase):
         self.assertIsNone(recorded)
         self.assertIsNone(result)
 
+
+
+
+class BoundedScratchPermissionTests(unittest.TestCase):
+    """Disposable filesystem fixture with mocked Docker and root ownership."""
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.source = "b" * 40
+        self.name = "rcat-anyflip-stage-bounded-" + self.source
+        self.parent = root / "volumes" / self.name
+        self.data = self.parent / "_data"
+        self.data.mkdir(parents=True)
+        self.parent.chmod(0o701)
+        self.data.chmod(0o755)
+        digest = "sha256:" + "3" * 64
+        self.request = {"scratch_volume": self.name, "scratch_created_at": "fixture",
+                        "rotation_inputs_sha256": digest}
+        self.meta = {"Name": self.name, "Driver": "local", "Scope": "local",
+                     "CreatedAt": "fixture", "Options": None, "Mountpoint": str(self.data),
+                     "Labels": {"rcat.stage.scratch": adapter.SCRATCH_LABEL,
+                                "rcat.stage.rotation_inputs_sha256": digest}}
+        self.consumers = ""
+        self.recheck = Mock()
+
+        def docker(fixed, args):
+            if args == ["volume", "inspect", self.name]:
+                return json.dumps([self.meta])
+            if args == ["info", "--format", "{{.DockerRootDir}}"]:
+                return str(root)
+            if args == ["ps", "-aq", "--no-trunc", "--filter", "volume=" + self.name]:
+                return self.consumers
+            raise AssertionError("unexpected Docker operation")
+
+        def protected(path, *, private=False):
+            if private and stat.S_IMODE(path.stat().st_mode) != 0o700:
+                raise adapter.RotationRefused("private Stage directory permissions invalid")
+
+        real_fstat = os.fstat
+        def root_stat(fd):
+            st = real_fstat(fd)
+            return types.SimpleNamespace(st_dev=st.st_dev, st_ino=st.st_ino,
+                                         st_mode=st.st_mode, st_uid=0, st_gid=0)
+
+        stack.enter_context(patch.object(adapter, "SCRATCH_VOLUME", self.name))
+        stack.enter_context(patch.object(adapter, "_docker", side_effect=docker))
+        stack.enter_context(patch.object(adapter, "_protected_dir", side_effect=protected))
+        self.mounts = stack.enter_context(patch.object(adapter, "_no_mount_below"))
+        self.fstat = stack.enter_context(patch.object(adapter.os, "fstat", side_effect=root_stat))
+        self.chmod = stack.enter_context(patch.object(adapter.os, "fchmod", wraps=os.fchmod))
+
+    def prepare(self):
+        return adapter._prepare_bounded_scratch(FIXED, self.request, self.source, self.recheck)
+
+    def test_docker_0701_is_tightened_before_strict_guard(self):
+        with self.assertRaises(adapter.RotationRefused):
+            adapter._scratch_volume(FIXED, self.request)
+        self.assertEqual(self.prepare(), self.data)
+        self.assertEqual(stat.S_IMODE(self.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.data.stat().st_mode), 0o755)
+        self.assertEqual(adapter._scratch_volume(FIXED, self.request), self.data)
+        self.chmod.assert_called_once()
+        self.assertEqual(self.chmod.call_args.args[1], 0o700)
+
+    def test_already_private_volume_needs_no_chmod(self):
+        self.parent.chmod(0o700)
+        self.assertEqual(self.prepare(), self.data)
+        self.chmod.assert_not_called()
+
+    def test_refuses_unexpected_permission_or_nonempty_data(self):
+        for mode in (0o711, 0o755, 0o777):
+            self.parent.chmod(mode)
+            with self.subTest(mode=mode), self.assertRaises(adapter.RotationRefused):
+                self.prepare()
+        self.parent.chmod(0o701)
+        (self.data / "existing").write_text("preserve")
+        with self.assertRaises(adapter.RotationRefused):
+            self.prepare()
+        self.assertEqual((self.data / "existing").read_text(), "preserve")
+        self.chmod.assert_not_called()
+
+    def test_refuses_wrong_metadata_consumers_and_mounts(self):
+        self.meta["Driver"] = "other"
+        with self.assertRaises(adapter.RotationRefused):
+            self.prepare()
+        self.meta["Driver"] = "local"
+        self.consumers = "existing-container"
+        with self.assertRaises(adapter.RotationRefused):
+            self.prepare()
+        self.consumers = ""
+        self.mounts.side_effect = adapter.RotationRefused("mounted")
+        with self.assertRaises(adapter.RotationRefused):
+            self.prepare()
+        self.chmod.assert_not_called()
+
+    def test_refuses_wrong_source_or_authority_drift_before_chmod(self):
+        with self.assertRaises(adapter.RotationRefused):
+            adapter._prepare_bounded_scratch(FIXED, self.request, "c"*40, self.recheck)
+        self.recheck.side_effect = [None, adapter.RotationRefused("authority drift")]
+        with self.assertRaises(adapter.RotationRefused):
+            self.prepare()
+        self.assertEqual(stat.S_IMODE(self.parent.stat().st_mode), 0o701)
+        self.chmod.assert_not_called()
+
+
+
+class PrecheckpointRecoveryTests(unittest.TestCase):
+    def fixture(self):
+        candidate = {"stopped_epoch": EPOCH}
+        evidence = {name+"_sha256": "sha256:"+"1"*64 for name in
+                    ("failed_attempt","failed_result","custody_attempt","custody_resolved","native_start","custody_receipt")}
+        machine = "a"*32
+        grant = {"kind": adapter.RECOVERY_KIND, "target": "rcat-anyflip-stage",
+                 "enabled": True, "revoked": False, "execution_authorized": True, "machine_id": machine,
+                 "baseline": adapter.ANCHOR["source_commit"], "source": adapter.RECOVERY_SOURCE,
+                 "stopped_epoch": EPOCH, "maintenance": adapter.MAINTENANCE,
+                 "prior_work_acknowledgement": adapter.PRESERVATION_ACK,
+                 **evidence, "issued_at": "2026-12-17T13:00:00Z",
+                 "expires_at": "2026-12-17T13:30:00Z", "data_sha256": "sha256:"+"2"*64, "data_bytes": 5}
+        return candidate,evidence,machine,grant
+
+    def test_recovery_grant_is_exact_live_and_evidence_bound(self):
+        candidate,evidence,machine,grant = self.fixture()
+        now = datetime(2026,12,17,13,15,tzinfo=timezone.utc)
+        def validate(row, at=now):
+            return adapter._recovery_grant(json.dumps(row).encode(),candidate,evidence,machine,at)
+        self.assertEqual(validate(grant)["data_bytes"],5)
+        for change in ({"source":"c"*40},{"baseline":"c"*40},{"execution_authorized":False},
+                       {"revoked":True},{"failed_attempt_sha256":"sha256:"+"3"*64},
+                       {"expires_at":"2026-12-17T14:00:00Z"},{"machine_id":"b"*32},
+                       {"data_bytes":True},{"production_enabled":True}):
+            with self.subTest(change=change),self.assertRaises(adapter.RotationRefused):
+                validate({**grant,**change})
+        with self.assertRaises(adapter.RotationRefused):
+            validate(grant, datetime(2026,12,17,13,30,tzinfo=timezone.utc))
+
+    def test_recovery_generation_distinct_and_one_use(self):
+        candidate = {"source_commit":adapter.RECOVERY_SOURCE,"stopped_epoch":EPOCH}
+        pair = {"from":adapter.ANCHOR,"to":{"source_commit":adapter.RECOVERY_SOURCE}}
+        signed = {"rotation_inputs":pair,"rotation_inputs_sha256":adapter._digest(pair)}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(adapter,"_protected_dir"), \
+             patch.object(adapter,"_docker",return_value="rcat-anyflip-stage-bounded-"+adapter.RECOVERY_SOURCE):
+            root = Path(tmp)
+            with patch.object(adapter,"SLOT",root/"old"),patch.object(adapter,"RECOVERY",root/"snap"), \
+                 patch.object(adapter,"BOUNDED_POLICY",root/"policy"):
+                old = root/(adapter.BOUNDED_PREFIX+".native-attempt.json")
+                old.write_text("consumed")
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_generation(FIXED,candidate,signed)
+                gen = adapter._bounded_generation(FIXED,candidate,signed,recovery=True)
+                self.assertTrue(gen["slot"].endswith("-recovery1"))
+                self.assertTrue(gen["scratch_volume"].endswith("-recovery1"))
+                self.assertTrue(gen["reservation"].endswith(".recovery1.native-attempt.json"))
+                Path(gen["reservation"]).write_text("new consumed")
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_generation(FIXED,candidate,signed,recovery=True)
+                self.assertEqual(old.read_text(),"consumed")
+
+    def test_recovery_native_failure_preserves_both_reservations(self):
+        candidate = {"source_commit":adapter.RECOVERY_SOURCE,"stopped_epoch":EPOCH,
+                     "execution_authorized":True,"image_id":adapter.RECOVERY_IMAGE}
+        pair = {"from":adapter.ANCHOR,"to":{"source_commit":adapter.RECOVERY_SOURCE}}
+        signed = {"rotation_inputs":pair,"rotation_inputs_sha256":adapter._digest(pair)}
+        binding = {"grant_sha256":"sha256:"+"1"*64,"data_sha256":"sha256:"+"2"*64,"data_bytes":5}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root/(adapter.BOUNDED_PREFIX+".native-attempt.json")
+            old_result = root/(adapter.BOUNDED_PREFIX+".native-result.json")
+            old.write_text("original attempt")
+            old_result.write_text("original result")
+            marker = root/(adapter.BOUNDED_PREFIX+".recovery1.native-attempt.json")
+            result = root/(adapter.BOUNDED_PREFIX+".recovery1.native-result.json")
+            gen = {"slot":str(root/"fresh"),"recovery":str(root/"snapshot"),
+                   "scratch_volume":"fresh","reservation":str(marker)}
+            report = {"candidate":candidate,"signed_pair":signed,"fresh_generation":gen,
+                      "status":"custody_and_stopped_baseline_verified"}
+            def refused(directory):
+                self.assertEqual(json.loads(marker.read_text())["recovery"],binding)
+                raise OSError("fixture failure")
+            with patch.object(adapter,"_bounded_generation",return_value=gen), \
+                 patch.object(adapter,"_load",side_effect=[types.SimpleNamespace(),object(),object()]), \
+                 patch.object(adapter,"_bounded_new_dir",side_effect=refused), \
+                 patch.object(adapter,"_compose") as compose:
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_execute_locked(HELPERS,report,lambda *a,**kw:None,recovery=binding)
+                compose.assert_not_called()
+            self.assertEqual(old.read_text(),"original attempt")
+            self.assertEqual(old_result.read_text(),"original result")
+            self.assertEqual(json.loads(result.read_text())["status"],"failed_operator_recovery_required")
+            self.assertEqual(json.loads(result.read_text())["recovery"],binding)
+
+    def test_no_grant_or_consumed_recovery_never_executes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(adapter,"_helpers",return_value=HELPERS), \
+             patch.object(adapter,"_rotation_lock"),patch.object(adapter,"BOUNDED_POLICY",Path(tmp)/"policy"), \
+             patch.object(adapter,"_bounded_raw",side_effect=FileNotFoundError), \
+             patch.object(adapter,"_bounded_execute_locked") as execute:
+            with self.assertRaises(FileNotFoundError):
+                adapter.bounded_recover()
+            adapter.bounded_recovery_paths()[1].write_text("consumed")
+            with self.assertRaises(adapter.RotationRefused):
+                adapter.bounded_recover()
+            execute.assert_not_called()
 
 
 class BoundedCustodyTests(unittest.TestCase):
