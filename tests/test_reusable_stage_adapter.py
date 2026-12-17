@@ -512,6 +512,72 @@ class BoundedScratchPermissionTests(unittest.TestCase):
         self.chmod.assert_not_called()
 
 
+
+class PrecheckpointRecoveryTests(unittest.TestCase):
+    def fixture(self):
+        candidate = {"stopped_epoch": EPOCH}
+        evidence = {name+"_sha256": "sha256:"+"1"*64 for name in
+                    ("failed_attempt","failed_result","custody_attempt","custody_resolved","native_start","custody_receipt")}
+        machine = "a"*32
+        grant = {"kind": adapter.RECOVERY_KIND, "target": "rcat-anyflip-stage",
+                 "enabled": True, "revoked": False, "execution_authorized": True, "machine_id": machine,
+                 "baseline": adapter.ANCHOR["source_commit"], "source": adapter.RECOVERY_SOURCE,
+                 "stopped_epoch": EPOCH, "maintenance": adapter.MAINTENANCE,
+                 "prior_work_acknowledgement": adapter.PRESERVATION_ACK,
+                 **evidence, "issued_at": "2026-12-17T13:00:00Z",
+                 "expires_at": "2026-12-17T13:30:00Z", "data_sha256": "sha256:"+"2"*64, "data_bytes": 5}
+        return candidate,evidence,machine,grant
+
+    def test_recovery_grant_is_exact_live_and_evidence_bound(self):
+        candidate,evidence,machine,grant = self.fixture()
+        now = datetime(2026,12,17,13,15,tzinfo=timezone.utc)
+        def validate(row, at=now):
+            return adapter._recovery_grant(json.dumps(row).encode(),candidate,evidence,machine,at)
+        self.assertEqual(validate(grant)["data_bytes"],5)
+        for change in ({"source":"c"*40},{"baseline":"c"*40},{"execution_authorized":False},
+                       {"revoked":True},{"failed_attempt_sha256":"sha256:"+"3"*64},
+                       {"expires_at":"2026-12-17T14:00:00Z"},{"machine_id":"b"*32},
+                       {"data_bytes":True},{"production_enabled":True}):
+            with self.subTest(change=change),self.assertRaises(adapter.RotationRefused):
+                validate({**grant,**change})
+        with self.assertRaises(adapter.RotationRefused):
+            validate(grant, datetime(2026,12,17,13,30,tzinfo=timezone.utc))
+
+    def test_recovery_generation_distinct_and_one_use(self):
+        candidate = {"source_commit":adapter.RECOVERY_SOURCE,"stopped_epoch":EPOCH}
+        pair = {"from":adapter.ANCHOR,"to":{"source_commit":adapter.RECOVERY_SOURCE}}
+        signed = {"rotation_inputs":pair,"rotation_inputs_sha256":adapter._digest(pair)}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(adapter,"_protected_dir"), \
+             patch.object(adapter,"_docker",return_value="rcat-anyflip-stage-bounded-"+adapter.RECOVERY_SOURCE):
+            root = Path(tmp)
+            with patch.object(adapter,"SLOT",root/"old"),patch.object(adapter,"RECOVERY",root/"snap"), \
+                 patch.object(adapter,"BOUNDED_POLICY",root/"policy"):
+                old = root/(adapter.BOUNDED_PREFIX+".native-attempt.json")
+                old.write_text("consumed")
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_generation(FIXED,candidate,signed)
+                gen = adapter._bounded_generation(FIXED,candidate,signed,recovery=True)
+                self.assertTrue(gen["slot"].endswith("-recovery1"))
+                self.assertTrue(gen["scratch_volume"].endswith("-recovery1"))
+                self.assertTrue(gen["reservation"].endswith(".recovery1.native-attempt.json"))
+                Path(gen["reservation"]).write_text("new consumed")
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_generation(FIXED,candidate,signed,recovery=True)
+                self.assertEqual(old.read_text(),"consumed")
+
+    def test_no_grant_or_consumed_recovery_never_executes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(adapter,"_helpers",return_value=HELPERS), \
+             patch.object(adapter,"_rotation_lock"),patch.object(adapter,"BOUNDED_POLICY",Path(tmp)/"policy"), \
+             patch.object(adapter,"_bounded_raw",side_effect=FileNotFoundError), \
+             patch.object(adapter,"_bounded_execute_locked") as execute:
+            with self.assertRaises(FileNotFoundError):
+                adapter.bounded_recover()
+            adapter.bounded_recovery_paths()[1].write_text("consumed")
+            with self.assertRaises(adapter.RotationRefused):
+                adapter.bounded_recover()
+            execute.assert_not_called()
+
+
 class BoundedCustodyTests(unittest.TestCase):
     """Only synthetic objects and mocked read-only native checks; no Host."""
     def test_successors_require_linked_native_and_independent_results(self):
