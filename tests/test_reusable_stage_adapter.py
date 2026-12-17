@@ -565,6 +565,39 @@ class PrecheckpointRecoveryTests(unittest.TestCase):
                     adapter._bounded_generation(FIXED,candidate,signed,recovery=True)
                 self.assertEqual(old.read_text(),"consumed")
 
+    def test_recovery_native_failure_preserves_both_reservations(self):
+        candidate = {"source_commit":adapter.RECOVERY_SOURCE,"stopped_epoch":EPOCH,
+                     "execution_authorized":True,"image_id":adapter.RECOVERY_IMAGE}
+        pair = {"from":adapter.ANCHOR,"to":{"source_commit":adapter.RECOVERY_SOURCE}}
+        signed = {"rotation_inputs":pair,"rotation_inputs_sha256":adapter._digest(pair)}
+        binding = {"grant_sha256":"sha256:"+"1"*64,"data_sha256":"sha256:"+"2"*64,"data_bytes":5}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root/(adapter.BOUNDED_PREFIX+".native-attempt.json")
+            old_result = root/(adapter.BOUNDED_PREFIX+".native-result.json")
+            old.write_text("original attempt")
+            old_result.write_text("original result")
+            marker = root/(adapter.BOUNDED_PREFIX+".recovery1.native-attempt.json")
+            result = root/(adapter.BOUNDED_PREFIX+".recovery1.native-result.json")
+            gen = {"slot":str(root/"fresh"),"recovery":str(root/"snapshot"),
+                   "scratch_volume":"fresh","reservation":str(marker)}
+            report = {"candidate":candidate,"signed_pair":signed,"fresh_generation":gen,
+                      "status":"custody_and_stopped_baseline_verified"}
+            def refused(directory):
+                self.assertEqual(json.loads(marker.read_text())["recovery"],binding)
+                raise OSError("fixture failure")
+            with patch.object(adapter,"_bounded_generation",return_value=gen), \
+                 patch.object(adapter,"_load",side_effect=[types.SimpleNamespace(),object(),object()]), \
+                 patch.object(adapter,"_bounded_new_dir",side_effect=refused), \
+                 patch.object(adapter,"_compose") as compose:
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_execute_locked(HELPERS,report,lambda *a,**kw:None,recovery=binding)
+                compose.assert_not_called()
+            self.assertEqual(old.read_text(),"original attempt")
+            self.assertEqual(old_result.read_text(),"original result")
+            self.assertEqual(json.loads(result.read_text())["status"],"failed_operator_recovery_required")
+            self.assertEqual(json.loads(result.read_text())["recovery"],binding)
+
     def test_no_grant_or_consumed_recovery_never_executes(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(adapter,"_helpers",return_value=HELPERS), \
              patch.object(adapter,"_rotation_lock"),patch.object(adapter,"BOUNDED_POLICY",Path(tmp)/"policy"), \

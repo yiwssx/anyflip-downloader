@@ -1479,7 +1479,7 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
     gen = _bounded_generation(fixed, candidate, signed, recovery=True) if recovery else _bounded_generation(fixed, candidate, signed)
     _bounded_require(gen == report["fresh_generation"])
     marker = Path(gen["reservation"])
-    result_path = marker.with_name(marker.name.removesuffix(".native-attempt.json") + ".native-result.json")
+    result_path = marker.with_name(BOUNDED_PREFIX + (".recovery1" if recovery else "") + ".native-result.json")
     reservation = {"kind": "rcat.anyflip.stage.bounded-native-attempt.v1",
                    "candidate": candidate, "rotation_inputs_sha256": _digest(pair),
                    "generation": gen, "prior_idle_verified": False,
@@ -1725,7 +1725,8 @@ def _recovery_history(reservation, result):
     grant = _bounded_raw(bounded_recovery_paths()[0])
     binding = _recovery_grant(grant, candidate, evidence, _recovery_machine(), None)
     _bounded_require(reservation["candidate"] == candidate
-                     and reservation.get("recovery") == result.get("recovery") == binding)
+                     and reservation.get("recovery") == result.get("recovery") == binding
+                     and result.get("reservation_sha256") == _digest(reservation))
 
 
 def _recovery_facts_locked(helpers):
