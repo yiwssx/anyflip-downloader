@@ -9,7 +9,7 @@
 :root {
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", Tahoma, sans-serif;
   color-scheme: light;
-  --radius: 0.875rem;
+  --radius: 0.625rem;
   --background: #f3faf1;
   --foreground: #183e2b;
   --card: #ffffff;
