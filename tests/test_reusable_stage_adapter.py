@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
+import stat
 from pathlib import Path
 import tempfile
 import types
@@ -405,6 +406,110 @@ class SwitchTests(unittest.TestCase):
         self.assertIsNone(recorded)
         self.assertIsNone(result)
 
+
+
+
+class BoundedScratchPermissionTests(unittest.TestCase):
+    """Disposable filesystem fixture with mocked Docker and root ownership."""
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.source = "b" * 40
+        self.name = "rcat-anyflip-stage-bounded-" + self.source
+        self.parent = root / "volumes" / self.name
+        self.data = self.parent / "_data"
+        self.data.mkdir(parents=True)
+        self.parent.chmod(0o701)
+        self.data.chmod(0o755)
+        digest = "sha256:" + "3" * 64
+        self.request = {"scratch_volume": self.name, "scratch_created_at": "fixture",
+                        "rotation_inputs_sha256": digest}
+        self.meta = {"Name": self.name, "Driver": "local", "Scope": "local",
+                     "CreatedAt": "fixture", "Options": None, "Mountpoint": str(self.data),
+                     "Labels": {"rcat.stage.scratch": adapter.SCRATCH_LABEL,
+                                "rcat.stage.rotation_inputs_sha256": digest}}
+        self.consumers = ""
+        self.recheck = Mock()
+
+        def docker(fixed, args):
+            if args == ["volume", "inspect", self.name]:
+                return json.dumps([self.meta])
+            if args == ["info", "--format", "{{.DockerRootDir}}"]:
+                return str(root)
+            if args == ["ps", "-aq", "--no-trunc", "--filter", "volume=" + self.name]:
+                return self.consumers
+            raise AssertionError("unexpected Docker operation")
+
+        def protected(path, *, private=False):
+            if private and stat.S_IMODE(path.stat().st_mode) != 0o700:
+                raise adapter.RotationRefused("private Stage directory permissions invalid")
+
+        real_fstat = os.fstat
+        def root_stat(fd):
+            st = real_fstat(fd)
+            return types.SimpleNamespace(st_dev=st.st_dev, st_ino=st.st_ino,
+                                         st_mode=st.st_mode, st_uid=0, st_gid=0)
+
+        stack.enter_context(patch.object(adapter, "SCRATCH_VOLUME", self.name))
+        stack.enter_context(patch.object(adapter, "_docker", side_effect=docker))
+        stack.enter_context(patch.object(adapter, "_protected_dir", side_effect=protected))
+        self.mounts = stack.enter_context(patch.object(adapter, "_no_mount_below"))
+        self.fstat = stack.enter_context(patch.object(adapter.os, "fstat", side_effect=root_stat))
+        self.chmod = stack.enter_context(patch.object(adapter.os, "fchmod", wraps=os.fchmod))
+
+    def prepare(self):
+        return adapter._prepare_bounded_scratch(FIXED, self.request, self.source, self.recheck)
+
+    def test_docker_0701_is_tightened_before_strict_guard(self):
+        with self.assertRaises(adapter.RotationRefused):
+            adapter._scratch_volume(FIXED, self.request)
+        self.assertEqual(self.prepare(), self.data)
+        self.assertEqual(stat.S_IMODE(self.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.data.stat().st_mode), 0o755)
+        self.assertEqual(adapter._scratch_volume(FIXED, self.request), self.data)
+        self.chmod.assert_called_once()
+        self.assertEqual(self.chmod.call_args.args[1], 0o700)
+
+    def test_already_private_volume_needs_no_chmod(self):
+        self.parent.chmod(0o700)
+        self.assertEqual(self.prepare(), self.data)
+        self.chmod.assert_not_called()
+
+    def test_refuses_unexpected_permission_or_nonempty_data(self):
+        for mode in (0o711, 0o755, 0o777):
+            self.parent.chmod(mode)
+            with self.subTest(mode=mode), self.assertRaises(adapter.RotationRefused):
+                self.prepare()
+        self.parent.chmod(0o701)
+        (self.data / "existing").write_text("preserve")
+        with self.assertRaises(adapter.RotationRefused):
+            self.prepare()
+        self.assertEqual((self.data / "existing").read_text(), "preserve")
+        self.chmod.assert_not_called()
+
+    def test_refuses_wrong_metadata_consumers_and_mounts(self):
+        self.meta["Driver"] = "other"
+        with self.assertRaises(adapter.RotationRefused):
+            self.prepare()
+        self.meta["Driver"] = "local"
+        self.consumers = "existing-container"
+        with self.assertRaises(adapter.RotationRefused):
+            self.prepare()
+        self.consumers = ""
+        self.mounts.side_effect = adapter.RotationRefused("mounted")
+        with self.assertRaises(adapter.RotationRefused):
+            self.prepare()
+        self.chmod.assert_not_called()
+
+    def test_refuses_wrong_source_or_authority_drift_before_chmod(self):
+        with self.assertRaises(adapter.RotationRefused):
+            adapter._prepare_bounded_scratch(FIXED, self.request, "c"*40, self.recheck)
+        self.recheck.side_effect = [None, adapter.RotationRefused("authority drift")]
+        with self.assertRaises(adapter.RotationRefused):
+            self.prepare()
+        self.assertEqual(stat.S_IMODE(self.parent.stat().st_mode), 0o701)
+        self.chmod.assert_not_called()
 
 
 class BoundedCustodyTests(unittest.TestCase):

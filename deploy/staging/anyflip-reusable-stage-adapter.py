@@ -562,13 +562,14 @@ def _volume(fixed):
     return path
 
 
-def _scratch_volume(fixed, request):
+def _scratch_volume_path(fixed, request):
+    """Verify Docker identity, containment and non-use before private-mode checks."""
     rows = json.loads(_docker(fixed, ["volume", "inspect", SCRATCH_VOLUME]))
     if not isinstance(rows, list) or len(rows) != 1:
         raise RotationRefused("separately provisioned scratch volume unavailable")
     meta = rows[0]
     path = Path(_docker(fixed, ["info", "--format", "{{.DockerRootDir}}"])) / "volumes" / SCRATCH_VOLUME / "_data"
-    _protected_dir(path.parent, private=True)
+    _protected_dir(path.parent)
     if (meta.get("Name") != SCRATCH_VOLUME or meta.get("Driver") != "local"
             or meta.get("Options") not in (None, {}) or meta.get("Scope") != "local"
             or meta.get("CreatedAt") != request["scratch_created_at"]
@@ -579,6 +580,63 @@ def _scratch_volume(fixed, request):
             or _docker(fixed, ["ps", "-aq", "--no-trunc", "--filter", "volume=" + SCRATCH_VOLUME])):
         raise RotationRefused("unapproved or in-use scratch volume")
     _no_mount_below(path)
+    return path
+
+
+def _scratch_volume(fixed, request):
+    path = _scratch_volume_path(fixed, request)
+    _protected_dir(path.parent, private=True)
+    return path
+
+
+def _prepare_bounded_scratch(fixed, request, source, recheck):
+    """Tighten only a newly created, candidate-bound empty local volume.
+
+    Called once after the durable reservation and successful Docker create.
+    The legacy/manual path and all subsequent checks still require 0700.
+    Never use on a consumed generation or as an operator repair command.
+    """
+    _bounded_require(type(source) is str and re.fullmatch(r"[0-9a-f]{40}", source)
+                     and SCRATCH_VOLUME == "rcat-anyflip-stage-bounded-" + source
+                     and request["scratch_volume"] == SCRATCH_VOLUME
+                     and SCRATCH_VOLUME != fixed.VOLUME)
+    recheck()
+    path = _scratch_volume_path(fixed, request)
+    _no_mount_below(path.parent)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    def identity(st):
+        return (st.st_dev, st.st_ino)
+
+    def fresh(parent_fd, data_fd):
+        parent, data = os.fstat(parent_fd), os.fstat(data_fd)
+        _bounded_require(parent.st_uid == parent.st_gid == data.st_uid == data.st_gid == 0
+                         and stat.S_IMODE(parent.st_mode) in (0o700, 0o701)
+                         and not data.st_mode & 0o022
+                         and identity(parent) == identity(path.parent.lstat())
+                         and identity(data) == identity(path.lstat())
+                         and not os.listdir(data_fd))
+        return parent
+
+    parent_fd = os.open(path.parent, flags)
+    try:
+        data_fd = os.open("_data", flags, dir_fd=parent_fd)
+        try:
+            fresh(parent_fd, data_fd)
+            recheck()
+            _bounded_require(_scratch_volume_path(fixed, request) == path)
+            _no_mount_below(path.parent)
+            parent = fresh(parent_fd, data_fd)
+            if stat.S_IMODE(parent.st_mode) == 0o701:
+                os.fchmod(parent_fd, 0o700)
+                os.fsync(parent_fd)
+            _bounded_require(stat.S_IMODE(fresh(parent_fd, data_fd).st_mode) == 0o700)
+            _bounded_require(_scratch_volume(fixed, request) == path)
+            recheck()
+        finally:
+            os.close(data_fd)
+    finally:
+        os.close(parent_fd)
     return path
 
 
@@ -1448,7 +1506,8 @@ def _bounded_execute_locked(helpers, report, recheck):
                    "rotation_inputs_sha256": _digest(pair),
                    "scratch_volume": scratch, "scratch_created_at": rows[0]["CreatedAt"],
                    "maintenance": MAINTENANCE, "prior_work_acknowledgement": PRESERVATION_ACK}
-        a._scratch_volume(fixed, request)
+        a._prepare_bounded_scratch(fixed, request, candidate["source_commit"],
+                                   lambda: recheck(reservation))
         a._write_once(a.SLOT / "checkpoint-intent.json", request)
         recheck(reservation)
         receipt = checkpoint._produce(a, helpers, expected_stopped_epoch=candidate["stopped_epoch"])
