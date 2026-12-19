@@ -562,31 +562,74 @@ def _volume(fixed):
     return path
 
 
+# Guard IDs are fixed source literals, not exception text or host data.
+_SCRATCH_GUARDS = frozenset((
+    "generation", "inspect", "inspect_shape", "docker_root", "ancestry",
+    "volume_name", "volume_driver", "volume_options", "volume_scope",
+    "volume_created_at", "volume_mountpoint", "volume_labels",
+    "volume_canonical_path", "volume_in_use", "data_mount_topology",
+    "parent_mount_topology", "open_parent", "open_data", "owner",
+    "parent_mode", "data_mode", "parent_inode", "data_inode", "not_empty",
+    "unchanged_path", "private_mode_transition", "strict_private_mode",
+    "recheck_original", "recheck_recovery1", "recheck_recovery2", "recheck_history",
+    "recheck_authority", "recheck_baseline", "recheck_grant_identity",
+    "recheck_grant", "recheck_journal", "recheck_stopped_epoch",
+))
+
+
+@contextmanager
+def _scratch_guard(code):
+    """Tag the first failure without changing its type or the refusal."""
+    try:
+        yield
+    except Exception as exc:
+        if code in _SCRATCH_GUARDS and getattr(exc, "_scratch_guard_id", None) is None:
+            exc._scratch_guard_id = code
+        raise
+
+
+def _scratch_require(ok, code, *, reason="bounded AnyFlip policy or custody differs"):
+    with _scratch_guard(code):
+        if not ok:
+            raise RotationRefused(reason)
+
+
 def _scratch_volume_path(fixed, request, *, volume=None):
     """Verify Docker identity, containment and non-use before private-mode checks."""
     volume = SCRATCH_VOLUME if volume is None else volume
-    rows = json.loads(_docker(fixed, ["volume", "inspect", volume]))
-    if not isinstance(rows, list) or len(rows) != 1:
-        raise RotationRefused("separately provisioned scratch volume unavailable")
+    with _scratch_guard("inspect"):
+        rows = json.loads(_docker(fixed, ["volume", "inspect", volume]))
+    _scratch_require(isinstance(rows, list) and len(rows) == 1, "inspect_shape",
+                     reason="separately provisioned scratch volume unavailable")
     meta = rows[0]
-    path = Path(_docker(fixed, ["info", "--format", "{{.DockerRootDir}}"])) / "volumes" / volume / "_data"
-    _protected_dir(path.parent)
-    if (meta.get("Name") != volume or meta.get("Driver") != "local"
-            or meta.get("Options") not in (None, {}) or meta.get("Scope") != "local"
-            or meta.get("CreatedAt") != request["scratch_created_at"]
-            or meta.get("Mountpoint") != str(path)
-            or meta.get("Labels") != {"rcat.stage.scratch": SCRATCH_LABEL,
-                                      "rcat.stage.rotation_inputs_sha256": request["rotation_inputs_sha256"]}
-            or path != path.resolve(strict=True)
-            or _docker(fixed, ["ps", "-aq", "--no-trunc", "--filter", "volume=" + volume])):
-        raise RotationRefused("unapproved or in-use scratch volume")
-    _no_mount_below(path)
+    with _scratch_guard("docker_root"):
+        path = Path(_docker(fixed, ["info", "--format", "{{.DockerRootDir}}"])) / "volumes" / volume / "_data"
+    with _scratch_guard("ancestry"):
+        _protected_dir(path.parent)
+    reason = "unapproved or in-use scratch volume"
+    _scratch_require(meta.get("Name") == volume, "volume_name", reason=reason)
+    _scratch_require(meta.get("Driver") == "local", "volume_driver", reason=reason)
+    _scratch_require(meta.get("Options") in (None, {}), "volume_options", reason=reason)
+    _scratch_require(meta.get("Scope") == "local", "volume_scope", reason=reason)
+    _scratch_require(meta.get("CreatedAt") == request["scratch_created_at"], "volume_created_at", reason=reason)
+    _scratch_require(meta.get("Mountpoint") == str(path), "volume_mountpoint", reason=reason)
+    _scratch_require(meta.get("Labels") == {"rcat.stage.scratch": SCRATCH_LABEL,
+                                           "rcat.stage.rotation_inputs_sha256": request["rotation_inputs_sha256"]},
+                     "volume_labels", reason=reason)
+    with _scratch_guard("volume_canonical_path"):
+        _scratch_require(path == path.resolve(strict=True), "volume_canonical_path", reason=reason)
+    with _scratch_guard("volume_in_use"):
+        _scratch_require(not _docker(fixed, ["ps", "-aq", "--no-trunc", "--filter", "volume=" + volume]),
+                         "volume_in_use", reason=reason)
+    with _scratch_guard("data_mount_topology"):
+        _no_mount_below(path)
     return path
 
 
 def _scratch_volume(fixed, request):
     path = _scratch_volume_path(fixed, request)
-    _protected_dir(path.parent, private=True)
+    with _scratch_guard("strict_private_mode"):
+        _protected_dir(path.parent, private=True)
     return path
 
 
@@ -597,44 +640,56 @@ def _prepare_bounded_scratch(fixed, request, source, recheck, *, recovery=False,
     The legacy/manual path and all subsequent checks still require 0700.
     Never use on a consumed generation or as an operator repair command.
     """
-    _bounded_require(type(source) is str and re.fullmatch(r"[0-9a-f]{40}", source)
+    _scratch_require(type(source) is str and re.fullmatch(r"[0-9a-f]{40}", source)
                      and (not (recovery or forward) or source == RECOVERY_SOURCE)
                      and (not forward or recovery)
                      and SCRATCH_VOLUME == "rcat-anyflip-stage-bounded-" + source + _recovery_suffix(recovery, forward)
                      and request["scratch_volume"] == SCRATCH_VOLUME
-                     and SCRATCH_VOLUME != fixed.VOLUME)
+                     and SCRATCH_VOLUME != fixed.VOLUME, "generation")
     recheck()
     path = _scratch_volume_path(fixed, request)
-    _no_mount_below(path.parent)
+    with _scratch_guard("parent_mount_topology"):
+        _no_mount_below(path.parent)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
     def identity(st):
         return (st.st_dev, st.st_ino)
 
     def fresh(parent_fd, data_fd):
-        parent, data = os.fstat(parent_fd), os.fstat(data_fd)
-        _bounded_require(parent.st_uid == parent.st_gid == data.st_uid == data.st_gid == 0
-                         and stat.S_IMODE(parent.st_mode) in (0o700, 0o701)
-                         and not data.st_mode & 0o022
-                         and identity(parent) == identity(path.parent.lstat())
-                         and identity(data) == identity(path.lstat())
-                         and not os.listdir(data_fd))
+        with _scratch_guard("open_parent"):
+            parent = os.fstat(parent_fd)
+        with _scratch_guard("open_data"):
+            data = os.fstat(data_fd)
+        _scratch_require(parent.st_uid == parent.st_gid == data.st_uid == data.st_gid == 0, "owner")
+        _scratch_require(stat.S_IMODE(parent.st_mode) in (0o700, 0o701), "parent_mode")
+        _scratch_require(not data.st_mode & 0o022, "data_mode")
+        with _scratch_guard("parent_inode"):
+            _scratch_require(identity(parent) == identity(path.parent.lstat()), "parent_inode")
+        with _scratch_guard("data_inode"):
+            _scratch_require(identity(data) == identity(path.lstat()), "data_inode")
+        with _scratch_guard("not_empty"):
+            _scratch_require(not os.listdir(data_fd), "not_empty")
         return parent
 
-    parent_fd = os.open(path.parent, flags)
+    with _scratch_guard("open_parent"):
+        parent_fd = os.open(path.parent, flags)
     try:
-        data_fd = os.open("_data", flags, dir_fd=parent_fd)
+        with _scratch_guard("open_data"):
+            data_fd = os.open("_data", flags, dir_fd=parent_fd)
         try:
             fresh(parent_fd, data_fd)
             recheck()
-            _bounded_require(_scratch_volume_path(fixed, request) == path)
-            _no_mount_below(path.parent)
+            _scratch_require(_scratch_volume_path(fixed, request) == path, "unchanged_path")
+            with _scratch_guard("parent_mount_topology"):
+                _no_mount_below(path.parent)
             parent = fresh(parent_fd, data_fd)
-            if stat.S_IMODE(parent.st_mode) == 0o701:
-                os.fchmod(parent_fd, 0o700)
-                os.fsync(parent_fd)
-            _bounded_require(stat.S_IMODE(fresh(parent_fd, data_fd).st_mode) == 0o700)
-            _bounded_require(_scratch_volume(fixed, request) == path)
+            with _scratch_guard("private_mode_transition"):
+                if stat.S_IMODE(parent.st_mode) == 0o701:
+                    os.fchmod(parent_fd, 0o700)
+                    os.fsync(parent_fd)
+                _scratch_require(stat.S_IMODE(fresh(parent_fd, data_fd).st_mode) == 0o700,
+                                 "private_mode_transition")
+            _scratch_require(_scratch_volume(fixed, request) == path, "unchanged_path")
             recheck()
         finally:
             os.close(data_fd)
@@ -1635,6 +1690,10 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
                        "local_io" if isinstance(exc, OSError) else
                        "command_failed" if isinstance(exc, subprocess.SubprocessError) else "unexpected")
             facts.update(failure_phase=phase, failure_class=failure)
+            if forward == TERMINAL_RECOVERY and phase == "secure_scratch":
+                guard = getattr(exc, "_scratch_guard_id", None)
+                if type(guard) is str and guard in _SCRATCH_GUARDS:
+                    facts["failure_guard"] = guard
         _write_once(result_path, {**facts, "status": "failed_operator_recovery_required",
                                   "running_identity_verified": False, "health_verified": False})
         raise RotationRefused("bounded stopped rotation failed; preserve native attempt") from None
@@ -2077,19 +2136,32 @@ def bounded_terminal_recover(*, check_authority):
         _bounded_require(Path(generation["reservation"]) == marker)
 
         def recheck(reservation=None, *, stopped=True):
-            fresh, first, _, _, history = _failed_recovery_evidence()
-            _, prior = _forward_history(candidate, first, history, machine)
-            prior2, more, end = _terminal_history(candidate, first, {**history, **prior}, machine)
-            _bounded_require(fresh == candidate and {**history, **prior, **more} == evidence
-                and (prior2, end) == (previous, expiry) and check_authority() == authority
-                and _accepted_baseline() == (ANCHOR, ANCHOR_SLOT, BOUNDED_PREFIX)
-                and _bounded_raw(grant_path) == raw and _recovery_machine() == machine
-                and _terminal_grant(raw, candidate, evidence, machine, previous, expiry,
-                                    datetime.now(timezone.utc), authority=authority) == binding
-                and (not os.path.lexists(marker) if reservation is None else _read(marker) == reservation)
-                and not os.path.lexists(result) and not os.path.lexists(accepted))
+            with _scratch_guard("recheck_original"):
+                fresh, first, _, _, history = _failed_recovery_evidence()
+            with _scratch_guard("recheck_recovery1"):
+                _, prior = _forward_history(candidate, first, history, machine)
+            with _scratch_guard("recheck_recovery2"):
+                prior2, more, end = _terminal_history(candidate, first, {**history, **prior}, machine)
+            _scratch_require(fresh == candidate and {**history, **prior, **more} == evidence
+                             and (prior2, end) == (previous, expiry), "recheck_history")
+            with _scratch_guard("recheck_authority"):
+                _scratch_require(check_authority() == authority, "recheck_authority")
+            with _scratch_guard("recheck_baseline"):
+                _scratch_require(_accepted_baseline() == (ANCHOR, ANCHOR_SLOT, BOUNDED_PREFIX),
+                                 "recheck_baseline")
+            with _scratch_guard("recheck_grant_identity"):
+                _scratch_require(_bounded_raw(grant_path) == raw and _recovery_machine() == machine,
+                                 "recheck_grant_identity")
+            with _scratch_guard("recheck_grant"):
+                _scratch_require(_terminal_grant(raw, candidate, evidence, machine, previous, expiry,
+                                                 datetime.now(timezone.utc), authority=authority) == binding,
+                                 "recheck_grant")
+            with _scratch_guard("recheck_journal"):
+                _scratch_require((not os.path.lexists(marker) if reservation is None else _read(marker) == reservation)
+                                 and not os.path.lexists(result) and not os.path.lexists(accepted), "recheck_journal")
             if stopped:
-                _bounded_require(_bounded_cold_snapshot(fixed, candidate) == snapshot)
+                with _scratch_guard("recheck_stopped_epoch"):
+                    _scratch_require(_bounded_cold_snapshot(fixed, candidate) == snapshot, "recheck_stopped_epoch")
         recheck()
         report = {"candidate": candidate, "signed_pair": signed, "fresh_generation": generation,
                   "status": "custody_and_stopped_baseline_verified"}
