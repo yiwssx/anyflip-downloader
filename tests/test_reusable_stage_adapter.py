@@ -621,6 +621,54 @@ class PrecheckpointRecoveryTests(unittest.TestCase):
             with self.assertRaises(adapter.RotationRefused):
                 adapter._bounded_generation(FIXED, candidate, signed, recovery=True, forward=True)
 
+    def test_forward_reissue_requires_expired_original_and_exact_owner_bound_evidence(self):
+        candidate, evidence, machine, old = self.fixture()
+        evidence = {**evidence, "recovery1_result_sha256": "sha256:" + "e"*64}
+        old = {**old, **evidence, "kind": adapter.FORWARD_RECOVERY_KIND}
+        encode = lambda doc: json.dumps(doc).encode("ascii")
+        original = encode(old)
+        grant = {**old, "issued_at": old["expires_at"], "expires_at": "2026-12-17T14:00:00Z"}
+        authority = {"standing_sha256": "sha256:"+"1"*64, "continuity_sha256": "sha256:"+"2"*64,
+                     "standing_expires": "2026-12-18T00:00:00Z"}
+        now = adapter._bounded_utc(grant["issued_at"])
+        document = {"kind": adapter.FORWARD_REISSUE_KIND, "previous_grant_sha256": adapter._bounded_hash(original),
+                    "authority": authority, "grant": grant}
+        raw = encode(document)
+        def verify(payload=raw, prior=original, current=authority, when=now):
+            return adapter._forward_reissued_grant(payload, prior, candidate, evidence, machine, when, authority=current)
+
+        result = verify()
+        self.assertEqual(result["generation"], "recovery2")
+        self.assertEqual(result["grant_sha256"], adapter._bounded_hash(raw))
+        self.assertEqual(result["reissue"]["previous_grant_sha256"], adapter._bounded_hash(original))
+        self.assertEqual(verify(current=None, when=None), result)
+        bad = (
+            dict(prior=original+b" "),
+            dict(current={**authority, "continuity_sha256": "sha256:"+"3"*64}),
+            dict(current=None),
+            dict(when=adapter._bounded_utc(grant["expires_at"])),
+            dict(payload=encode({**document, "grant": {**grant, "issued_at": old["issued_at"]}})),
+            dict(payload=encode({**document, "grant": {**grant, "data_bytes": old["data_bytes"]+1}})),
+            dict(payload=encode({**document, "grant": {**grant, "source": "a"*40}})),
+            dict(payload=encode({**document, "grant": {**grant, "enabled": False}})),
+        )
+        for case in bad:
+            with self.subTest(case=case.keys()), self.assertRaises(adapter.RotationRefused):
+                verify(**case)
+        self.assertNotEqual(adapter.forward_reissue_path(), adapter.bounded_recovery_paths(forward=True)[0])
+
+    def test_forward_reissue_refuses_if_same_generation_has_a_reservation(self):
+        from contextlib import nullcontext
+        with tempfile.TemporaryDirectory() as d, patch.object(adapter, "BOUNDED_POLICY", Path(d)/"policy"), \
+             patch.object(adapter, "_helpers", return_value=(FIXED, None, None)), \
+             patch.object(adapter, "_rotation_lock", side_effect=nullcontext), \
+             patch.object(adapter, "_bounded_raw") as protected_read:
+            _, marker, _, _ = adapter.bounded_recovery_paths(forward=True)
+            marker.write_text("consumed")
+            with self.assertRaises(adapter.RotationRefused):
+                adapter.bounded_recover(forward=True, check_authority=lambda: {})
+            protected_read.assert_not_called()
+
     def test_forward_dispatch_without_live_authority_callback_fails_before_native_load(self):
         with patch.object(adapter, "_helpers") as helpers:
             with self.assertRaises(adapter.RotationRefused):
