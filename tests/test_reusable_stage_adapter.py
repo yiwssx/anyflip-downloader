@@ -565,6 +565,95 @@ class PrecheckpointRecoveryTests(unittest.TestCase):
                     adapter._bounded_generation(FIXED,candidate,signed,recovery=True)
                 self.assertEqual(old.read_text(),"consumed")
 
+    def test_forward_recovery_is_distinct_one_use_and_bound_to_failed_recovery1(self):
+        candidate, evidence, machine, grant = self.fixture()
+        candidate = {**candidate, "source_commit": adapter.RECOVERY_SOURCE}
+        signed_pair = {"from": adapter.ANCHOR, "to": {"source_commit": adapter.RECOVERY_SOURCE}}
+        signed = {"rotation_inputs": signed_pair, "rotation_inputs_sha256": adapter._digest(signed_pair)}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(adapter, "_protected_dir"), \
+             patch.object(adapter, "_docker", return_value=""), \
+             patch.object(adapter, "BOUNDED_POLICY", Path(tmp) / "policy"), \
+             patch.object(adapter, "SLOT", Path(tmp) / "manual"), \
+             patch.object(adapter, "RECOVERY", Path(tmp) / "manual-snapshot"):
+            original = adapter._bounded_generation(FIXED, candidate, signed)
+            recovery1 = adapter._bounded_generation(FIXED, candidate, signed, recovery=True)
+            forward = adapter._bounded_generation(FIXED, candidate, signed, recovery=True, forward=True)
+            self.assertTrue(forward["reservation"].endswith(".recovery2.native-attempt.json"))
+            self.assertEqual(len({x["scratch_volume"] for x in (original, recovery1, forward)}), 3)
+            grant_path, marker, result, accepted = adapter.bounded_recovery_paths()
+            raw = json.dumps(grant).encode()
+            binding = adapter._recovery_grant(raw, candidate, evidence, machine, None)
+            reservation = {"kind": "rcat.anyflip.stage.bounded-native-attempt.v1",
+                           "candidate": candidate, "rotation_inputs_sha256": adapter._digest(signed_pair),
+                           "generation": recovery1, "prior_idle_verified": False,
+                           "prior_in_memory_work": "unknown", "recovery": binding}
+            failure = {"kind": "rcat.anyflip.stage.bounded-native-result.v1",
+                       "reservation_sha256": adapter._digest(reservation), "source_commit": adapter.RECOVERY_SOURCE,
+                       "image_id": adapter.RECOVERY_IMAGE, "prior_idle_verified": False,
+                       "prior_in_memory_work": "unknown", "independent_runtime_verification": False,
+                       "production_execution_enabled": False, "recovery": binding,
+                       "status": "failed_operator_recovery_required", "running_identity_verified": False,
+                       "health_verified": False}
+            for path, obj in ((grant_path, grant), (marker, reservation), (result, failure)):
+                path.write_text(json.dumps(obj))
+            previous = {path: path.read_bytes() for path in (grant_path, marker, result)}
+            with patch.object(adapter, "_bounded_raw", side_effect=lambda p, **_: p.read_bytes()):
+                reconstructed, bindings = adapter._forward_history(candidate, original, evidence, machine)
+                self.assertEqual(reconstructed, recovery1)
+                self.assertEqual(bindings["recovery1_result_sha256"], adapter._bounded_hash(previous[result]))
+                now = datetime(2026,12,17,13,15,tzinfo=timezone.utc)
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._recovery_grant(raw, candidate, {**evidence, **bindings}, machine, now, forward=True)
+                new_grant = {**grant, **bindings, "kind": adapter.FORWARD_RECOVERY_KIND}
+                bound = adapter._recovery_grant(json.dumps(new_grant).encode(), candidate,
+                                               {**evidence, **bindings}, machine, now, forward=True)
+                self.assertEqual(bound["generation"], "recovery2")
+                result.write_text(json.dumps({**failure, "health_verified": True}))
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._forward_history(candidate, original, evidence, machine)
+                result.write_bytes(previous[result])
+                accepted.write_text("settled")
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._forward_history(candidate, original, evidence, machine)
+            for path, before in previous.items():
+                self.assertEqual(path.read_bytes(), before)
+            Path(forward["reservation"]).write_text("consumed")
+            with self.assertRaises(adapter.RotationRefused):
+                adapter._bounded_generation(FIXED, candidate, signed, recovery=True, forward=True)
+
+    def test_forward_dispatch_without_live_authority_callback_fails_before_native_load(self):
+        with patch.object(adapter, "_helpers") as helpers:
+            with self.assertRaises(adapter.RotationRefused):
+                adapter.bounded_recover(forward=True)
+            helpers.assert_not_called()
+
+    def test_forward_failure_records_fixed_phase_without_error_text_and_never_starts(self):
+        candidate = {"source_commit": adapter.RECOVERY_SOURCE, "stopped_epoch": EPOCH,
+                     "execution_authorized": True, "image_id": adapter.RECOVERY_IMAGE}
+        pair = {"from": adapter.ANCHOR, "to": {"source_commit": adapter.RECOVERY_SOURCE}}
+        signed = {"rotation_inputs": pair, "rotation_inputs_sha256": adapter._digest(pair)}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root/(adapter.BOUNDED_PREFIX+".recovery2.native-attempt.json")
+            outcome = root/(adapter.BOUNDED_PREFIX+".recovery2.native-result.json")
+            gen = {"slot": str(root/"slot"), "recovery": str(root/"snapshot"),
+                   "scratch_volume": "fixture2", "reservation": str(marker)}
+            hooks = types.SimpleNamespace(_compose=Mock())
+            with patch.object(adapter, "_bounded_generation", return_value=gen) as generate, \
+                 patch.object(adapter, "_load", side_effect=[hooks, object(), object()]), \
+                 patch.object(adapter, "_bounded_new_dir", side_effect=OSError("not-for-the-receipt")):
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_execute_locked(HELPERS, {
+                        "candidate": candidate, "signed_pair": signed, "fresh_generation": gen,
+                        "status": "custody_and_stopped_baseline_verified",
+                    }, lambda *a, **kw: None, recovery={"generation": "recovery2"})
+            generate.assert_called_once_with(FIXED, candidate, signed, recovery=True, forward=True)
+            hooks._compose.assert_not_called()
+            self.assertTrue(marker.exists())
+            self.assertEqual(json.loads(outcome.read_text())["failure_phase"], "provision_directories")
+            self.assertEqual(json.loads(outcome.read_text())["failure_class"], "local_io")
+            self.assertNotIn("not-for-the-receipt", outcome.read_text())
+
     def test_recovery_native_failure_preserves_both_reservations(self):
         candidate = {"source_commit":adapter.RECOVERY_SOURCE,"stopped_epoch":EPOCH,
                      "execution_authorized":True,"image_id":adapter.RECOVERY_IMAGE}
