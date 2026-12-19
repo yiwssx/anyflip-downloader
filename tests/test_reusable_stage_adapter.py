@@ -1270,5 +1270,19 @@ class BoundedCustodyTests(unittest.TestCase):
             docker.assert_not_called()
 
 
+class SecureScratchTransactionTests(unittest.TestCase):
+    def test_terminal_sequence_fixed_guard_ids_and_no_retry(self):
+        from scratch_guard_sequence import run
+        for case, expected in (
+            ("stable", None), ("stable-observed-mode", None), ("parent-mode", "parent_mode"),
+            ("label-drift", "volume_labels"), ("expire-after-create", "recheck_grant"),
+            ("authority-drift", "recheck_authority"), ("label-transient", "volume_labels"),
+            ("container-transient", "volume_in_use"), ("mount-transient", "data_mount_topology"),
+            ("stopped-drift", "recheck_stopped_epoch"),
+        ):
+            with self.subTest(case=case):
+                run(case, expected_guard=expected)
+
+
 if __name__ == "__main__":
     unittest.main()
