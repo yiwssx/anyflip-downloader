@@ -669,6 +669,149 @@ class PrecheckpointRecoveryTests(unittest.TestCase):
                 adapter.bounded_recover(forward=True, check_authority=lambda: {})
             protected_read.assert_not_called()
 
+    def test_terminal_recovery_paths_are_distinct_and_do_not_replay(self):
+        from contextlib import nullcontext
+        with tempfile.TemporaryDirectory() as tmp, patch.object(adapter, "BOUNDED_POLICY", Path(tmp)/"policy"):
+            r1, r2, r3 = [adapter.bounded_recovery_paths(forward=gen)
+                          for gen in (False, True, adapter.TERMINAL_RECOVERY)]
+            self.assertEqual(len(set(r1 + r2 + r3)), 12)
+            for blocked in r3[1:]:
+                blocked.touch()
+                with patch.object(adapter, "_helpers", return_value=(FIXED, None, None)), \
+                     patch.object(adapter, "_rotation_lock", side_effect=nullcontext), \
+                     patch.object(adapter, "_bounded_raw") as read:
+                    with self.assertRaises(adapter.RotationRefused):
+                        adapter.bounded_terminal_recover(check_authority=lambda: {})
+                    read.assert_not_called()
+                blocked.unlink()
+
+    def terminal_fixture(self):
+        candidate, evidence, machine, original_grant = self.fixture()
+        candidate = {**candidate, "source_commit": adapter.RECOVERY_SOURCE}
+        evidence = {**evidence, "recovery1_result_sha256": "sha256:"+"e"*64}
+        old = {**original_grant, **evidence, "kind": adapter.FORWARD_RECOVERY_KIND}
+        raw = lambda x: json.dumps(x, sort_keys=True, separators=(",", ":")).encode("ascii")
+        authority = {"standing_sha256": "sha256:"+"1"*64, "continuity_sha256": "sha256:"+"2"*64,
+                     "standing_expires": "2026-12-18T00:00:00Z"}
+        reissued = {**old, "issued_at": old["expires_at"], "expires_at": "2026-12-17T14:00:00Z"}
+        previous = {"kind": adapter.FORWARD_REISSUE_KIND, "previous_grant_sha256": adapter._bounded_hash(raw(old)),
+                    "authority": authority, "grant": reissued}
+        prior = adapter._forward_reissued_grant(raw(previous), raw(old), candidate, evidence, machine, None)
+        return candidate, machine, evidence, old, previous, prior, authority, raw
+
+    def test_terminal_grant_requires_distinct_authorization_and_exact_old_bytes(self):
+        candidate, machine, evidence, old, previous, _, authority, raw = self.terminal_fixture()
+        evidence = {**evidence, "recovery2_reissue_sha256": adapter._bounded_hash(raw(previous)),
+                    "recovery2_result_sha256": "sha256:"+"f"*64}
+        grant = {**old, **evidence, "issued_at": "2026-12-17T14:01:00Z", "expires_at": "2026-12-17T14:30:00Z"}
+        envelope = {"kind": adapter.TERMINAL_RECOVERY_KIND, "authority": authority, "grant": grant}
+        g = {"scratch_volume": "fixture-recovery2"}
+        expiry = adapter._bounded_utc(previous["grant"]["expires_at"])
+        now = adapter._bounded_utc(grant["issued_at"])
+        def verify(doc=envelope, proof=authority, at=now):
+            return adapter._terminal_grant(raw(doc), candidate, evidence, machine, g, expiry, at, authority=proof)
+        with patch.object(adapter, "_bounded_raw", return_value=raw(previous)):
+            binding = verify()
+            self.assertEqual(binding["generation"], adapter.TERMINAL_RECOVERY)
+            self.assertEqual(binding["grant_sha256"], adapter._bounded_hash(raw(envelope)))
+            cases = (
+                {"doc": {**envelope, "kind": adapter.FORWARD_REISSUE_KIND}},
+                {"doc": {**envelope, "grant": {**grant, "issued_at": old["issued_at"]}}},
+                {"doc": {**envelope, "grant": {**grant, "data_bytes": grant["data_bytes"]+1}}},
+                {"proof": {**authority, "standing_sha256": "sha256:"+"9"*64}},
+                {"proof": None},
+                {"at": adapter._bounded_utc(grant["expires_at"])},
+            )
+            for kw in cases:
+                with self.subTest(kw=kw), self.assertRaises(adapter.RotationRefused):
+                    verify(**kw)
+        with patch.object(adapter, "_bounded_raw", return_value=raw(previous)+b" "):
+            with self.assertRaises(adapter.RotationRefused):
+                verify()
+
+    def test_terminal_history_refuses_altered_or_settled_recovery2(self):
+        candidate, machine, evidence, old, previous, prior, _, raw = self.terminal_fixture()
+        original = {"slot": "/fixture/slot", "recovery": "/fixture/recovery", "scratch_volume": "fixture",
+                    "rotation_inputs_sha256": "sha256:"+"a"*64}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(adapter, "BOUNDED_POLICY", Path(tmp)/"policy"), \
+             patch.object(adapter, "_bounded_raw", side_effect=lambda p: p.read_bytes()):
+            original_path, marker, result, accepted = adapter.bounded_recovery_paths(forward=True)
+            original_path.write_bytes(raw(old))
+            adapter.forward_reissue_path().write_bytes(raw(previous))
+            attempt = {"kind": "rcat.anyflip.stage.bounded-native-attempt.v1", "candidate": candidate,
+                "rotation_inputs_sha256": original["rotation_inputs_sha256"],
+                "generation": {**original, "slot": original["slot"]+"-recovery2",
+                    "recovery": original["recovery"]+"-recovery2", "scratch_volume": "fixture-recovery2",
+                    "reservation": str(marker)}, "prior_idle_verified": False,
+                "prior_in_memory_work": "unknown", "recovery": prior}
+            failed = {"kind": "rcat.anyflip.stage.bounded-native-result.v1",
+                "reservation_sha256": adapter._digest(attempt), "source_commit": adapter.RECOVERY_SOURCE,
+                "image_id": adapter.RECOVERY_IMAGE, "prior_idle_verified": False,
+                "prior_in_memory_work": "unknown", "independent_runtime_verification": False,
+                "production_execution_enabled": False, "recovery": prior,
+                "status": "failed_operator_recovery_required", "running_identity_verified": False,
+                "health_verified": False, "failure_phase": "secure_scratch", "failure_class": "unexpected"}
+            marker.write_bytes(raw(attempt))
+            result.write_bytes(raw(failed))
+            _, evidence2, _ = adapter._terminal_history(candidate, original, evidence, machine)
+            self.assertEqual(evidence2["recovery2_result_sha256"], adapter._bounded_hash(raw(failed)))
+            for change in ({"failure_phase": "start_and_verify_candidate"}, {"health_verified": True},
+                           {"reservation_sha256": "sha256:"+"0"*64}):
+                result.write_bytes(raw({**failed, **change}))
+                with self.subTest(change=change), self.assertRaises(adapter.RotationRefused):
+                    adapter._terminal_history(candidate, original, evidence, machine)
+            result.write_bytes(raw(failed))
+            accepted.write_bytes(b"{}")
+            with self.assertRaises(adapter.RotationRefused):
+                adapter._terminal_history(candidate, original, evidence, machine)
+
+    def test_terminal_execution_requires_fresh_facts_once_and_rechecks_live_authority(self):
+        from contextlib import nullcontext
+        candidate, machine, evidence, _, previous_reissue, _, authority, _ = self.terminal_fixture()
+        extra = {"recovery2_reissue_sha256": adapter._digest(previous_reissue)}
+        complete = {**evidence, **extra}
+        original = {"slot": "/fixture/slot"}
+        previous = {"scratch_volume": "fixture-recovery2"}
+        end = adapter._bounded_utc(previous_reissue["grant"]["expires_at"])
+        stopped = {"fixture": "stopped epoch"}
+        binding = {"generation": adapter.TERMINAL_RECOVERY, "data_sha256": "fixture-data", "data_bytes": 5}
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as patches:
+            def mock(key, **kw):
+                return patches.enter_context(patch.object(adapter, key, **kw))
+            mock("BOUNDED_POLICY", new=Path(tmp)/"policy")
+            grant, marker, _, _ = adapter.bounded_recovery_paths(forward=adapter.TERMINAL_RECOVERY)
+            grant.write_bytes(b"protected fixture")
+            mock("_rotation_lock", side_effect=nullcontext)
+            mock("_helpers", return_value=(FIXED, None, None))
+            mock("_bounded_raw", side_effect=lambda p:p.read_bytes())
+            mock("_recovery_machine", return_value=machine)
+            mock("_terminal_facts_locked", return_value=(candidate, {}, stopped, complete, "fixture-data", 5, previous, end))
+            mock("_terminal_grant", return_value=binding)
+            gen = mock("_bounded_generation", return_value={"reservation": str(marker)})
+            mock("_failed_recovery_evidence", return_value=(candidate, original, None, None, evidence))
+            mock("_forward_history", return_value=(None, {}))
+            mock("_terminal_history", return_value=(previous, extra, end))
+            mock("_accepted_baseline", return_value=(adapter.ANCHOR, adapter.ANCHOR_SLOT, adapter.BOUNDED_PREFIX))
+            mock("_bounded_cold_snapshot", return_value=stopped)
+            mock("_read", side_effect=lambda p:json.loads(p.read_text()))
+            check = Mock(return_value=authority)
+            def execute(helpers, report, recheck, *, recovery):
+                self.assertEqual(recovery, binding)
+                recheck()
+                marker.write_text("{}")
+                recheck({})
+                check.return_value = None
+                with self.assertRaises(adapter.RotationRefused):
+                    recheck({})
+                return {"fixture": "attempt consumed; no activation in mock"}
+            run = mock("_bounded_execute_locked", side_effect=execute)
+            self.assertIn("fixture", adapter.bounded_terminal_recover(check_authority=check))
+            gen.assert_called_once_with(FIXED, candidate, {}, recovery=True, forward=adapter.TERMINAL_RECOVERY)
+            with self.assertRaises(adapter.RotationRefused):
+                adapter.bounded_terminal_recover(check_authority=check)
+            run.assert_called_once()
+            self.assertEqual(grant.read_bytes(), b"protected fixture")
+
     def test_forward_dispatch_without_live_authority_callback_fails_before_native_load(self):
         with patch.object(adapter, "_helpers") as helpers:
             with self.assertRaises(adapter.RotationRefused):
@@ -701,6 +844,46 @@ class PrecheckpointRecoveryTests(unittest.TestCase):
             self.assertEqual(json.loads(outcome.read_text())["failure_phase"], "provision_directories")
             self.assertEqual(json.loads(outcome.read_text())["failure_class"], "local_io")
             self.assertNotIn("not-for-the-receipt", outcome.read_text())
+
+    def test_loaded_scratch_policy_refusal_is_not_reported_as_unexpected(self):
+        # The exact adapter is loaded into a second module instance in production.
+        isolated_spec = importlib.util.spec_from_file_location("isolated_test_adapter", SCRIPT)
+        child = importlib.util.module_from_spec(isolated_spec)
+        isolated_spec.loader.exec_module(child)
+        self.assertIsNot(child.RotationRefused, adapter.RotationRefused)
+        candidate = {"source_commit": adapter.RECOVERY_SOURCE, "image_id": adapter.RECOVERY_IMAGE,
+                     "pins_digest": "sha256:" + "3"*64, "bundle_digest": "sha256:"+"4"*64, "execution_authorized": True, "stopped_epoch": EPOCH}
+        entry = {"filename": "fixture.tar", "archive_digest": "sha256:"+"5"*64}
+        pair = {"from": entry, "to": entry}
+        signed = {"rotation_inputs": pair, "rotation_inputs_sha256": adapter._digest(pair),
+                  "baseline_bundle_digest": "sha256:"+"6"*64}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root/(adapter.BOUNDED_PREFIX+".recovery2.native-attempt.json")
+            result = root/(adapter.BOUNDED_PREFIX+".recovery2.native-result.json")
+            gen = {"slot": str(root/"slot"), "recovery": str(root/"checkpoint"), "reservation": str(marker),
+                   "scratch_volume": "fixture-volume"}
+            report = {"candidate": candidate, "signed_pair": signed, "fresh_generation": gen,
+                      "status": "custody_and_stopped_baseline_verified"}
+            importer = types.SimpleNamespace(_file=Mock(), LIMIT=100, BUNDLE_LIMIT=100)
+            with patch.object(adapter, "_bounded_generation", return_value=gen), \
+                 patch.object(adapter, "_load", side_effect=[child, object(), importer]), \
+                 patch.object(adapter, "_bounded_new_dir"), patch.object(adapter, "_protected_dir"), \
+                 patch.object(adapter, "_docker", side_effect=["", "fixture-volume", '[{"CreatedAt":"fixture"}]']), \
+                 patch.object(child, "_write_once"), \
+                 patch.object(child, "_prepare_bounded_scratch",
+                              side_effect=child.RotationRefused("details must not leak")), \
+                 patch.object(child, "_compose") as start:
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_execute_locked(HELPERS, report, lambda *_: None,
+                                                    recovery={"generation": "recovery2"})
+                start.assert_not_called()
+            native = json.loads(result.read_text())
+            self.assertTrue(marker.exists())
+            self.assertEqual(native["failure_phase"], "secure_scratch")
+            self.assertEqual(native["failure_class"], "policy_refused")
+            self.assertNotIn("details must not leak", result.read_text())
+            self.assertFalse(native["running_identity_verified"])
 
     def test_recovery_native_failure_preserves_both_reservations(self):
         candidate = {"source_commit":adapter.RECOVERY_SOURCE,"stopped_epoch":EPOCH,

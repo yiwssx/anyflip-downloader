@@ -1025,11 +1025,18 @@ RECOVERY_WRAPPER = "sha256:35e46b9eec7ef4dfde5f533476b3811117e5c628eef048dc8732f
 RECOVERY_KIND = "rcat.anyflip.stage.bounded-precheckpoint-recovery.v1"
 FORWARD_RECOVERY_CONTRACT = True
 FORWARD_REISSUE_CONTRACT = True
+TERMINAL_RECOVERY_CONTRACT = True
+TERMINAL_RECOVERY = "recovery3"
+TERMINAL_RECOVERY_KIND = "rcat.anyflip.stage.bounded-terminal-recovery.v1"
 FORWARD_REISSUE_KIND = "rcat.anyflip.stage.recovery2-reissue.v1"
 FORWARD_RECOVERY_KIND = "rcat.anyflip.stage.bounded-precheckpoint-forward-recovery.v1"
 
 
 def _recovery_suffix(recovery, forward=False):
+    if forward == TERMINAL_RECOVERY:
+        _bounded_require(recovery is True)
+        return "-recovery3"
+    _bounded_require(type(forward) is bool and (not forward or recovery))
     return "-recovery2" if forward else ("-recovery1" if recovery else "")
 
 
@@ -1053,13 +1060,15 @@ def _accepted_baseline():
     while True:
         prefix = "anyflip-bounded-" + entry["source_commit"]
         accepted = BOUNDED_POLICY.with_name(prefix + ".accepted.json")
-        settled_recoveries = ([path for path in (bounded_recovery_paths()[3], bounded_recovery_paths(forward=True)[3])
-                               if os.path.lexists(path)] if entry == ANCHOR else [])
+        settled_recoveries = ([(choice, bounded_recovery_paths(forward=choice)[3])
+                               for choice in (False, True, TERMINAL_RECOVERY)
+                               if os.path.lexists(bounded_recovery_paths(forward=choice)[3])]
+                              if entry == ANCHOR else [])
         recovery = bool(settled_recoveries)
-        forward = recovery and settled_recoveries[0] == bounded_recovery_paths(forward=True)[3]
+        forward = settled_recoveries[0][0] if recovery else False
         if recovery:
             _bounded_require(len(settled_recoveries) == 1 and not os.path.lexists(accepted))
-            accepted = settled_recoveries[0]
+            accepted = settled_recoveries[0][1]
         if not os.path.lexists(accepted):
             return entry, slot, prefix
         journal_prefix = prefix + _recovery_journal(recovery, forward)
@@ -1491,8 +1500,9 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
                      and report.get("status") == "custody_and_stopped_baseline_verified")
     signed = report["signed_pair"]
     pair = signed["rotation_inputs"]
-    forward = bool(recovery and recovery.get("generation") == "recovery2")
-    gen = (_bounded_generation(fixed, candidate, signed, recovery=True, forward=True) if forward else
+    generation = (recovery or {}).get("generation")
+    forward = TERMINAL_RECOVERY if generation == TERMINAL_RECOVERY else generation == "recovery2"
+    gen = (_bounded_generation(fixed, candidate, signed, recovery=True, forward=forward) if forward else
            _bounded_generation(fixed, candidate, signed, recovery=True) if recovery else
            _bounded_generation(fixed, candidate, signed))
     _bounded_require(gen == report["fresh_generation"])
@@ -1563,7 +1573,7 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
         phase = "secure_scratch"
         a._prepare_bounded_scratch(fixed, request, candidate["source_commit"],
                                    lambda: recheck(reservation), recovery=bool(recovery),
-                                   **({"forward": True} if forward else {}))
+                                   **({"forward": forward} if forward else {}))
         phase = "checkpoint_intent"
         a._write_once(a.SLOT / "checkpoint-intent.json", request)
         recheck(reservation)
@@ -1618,7 +1628,10 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
                 pass
         # Fixed identifiers only; exception strings can contain host data or credentials.
         if forward:
-            failure = ("policy_refused" if isinstance(exc, RotationRefused) else
+            loaded_refusal = getattr(a, "RotationRefused", None)
+            policy_refused = isinstance(exc, RotationRefused) or (
+                isinstance(loaded_refusal, type) and isinstance(exc, loaded_refusal))
+            failure = ("policy_refused" if policy_refused else
                        "local_io" if isinstance(exc, OSError) else
                        "command_failed" if isinstance(exc, subprocess.SubprocessError) else "unexpected")
             facts.update(failure_phase=phase, failure_class=failure)
@@ -1641,7 +1654,7 @@ def bounded_recovery_paths(*, forward=False):
 
 
 def _recovery_accepted():
-    return any(os.path.lexists(bounded_recovery_paths(forward=forward)[3]) for forward in (False, True))
+    return any(os.path.lexists(bounded_recovery_paths(forward=forward)[3]) for forward in (False, True, TERMINAL_RECOVERY))
 
 
 def _failed_recovery_evidence():
@@ -1794,7 +1807,11 @@ def _recovery_history(reservation, result, *, forward=False):
         _, prior = _forward_history(candidate, old, evidence, machine)
         evidence = {**evidence, **prior}
     grant = _bounded_raw(bounded_recovery_paths(forward=forward)[0])
-    if forward and "reissue" in reservation.get("recovery", {}):
+    if forward == TERMINAL_RECOVERY:
+        previous, prior_evidence, previous_expiry = _terminal_history(candidate, old, evidence, machine)
+        binding = _terminal_grant(grant, candidate, {**evidence, **prior_evidence}, machine,
+                                  previous, previous_expiry, None)
+    elif forward and "reissue" in reservation.get("recovery", {}):
         binding = _forward_reissued_grant(
             _bounded_raw(forward_reissue_path()), grant, candidate, evidence, machine, None)
     else:
@@ -1855,16 +1872,95 @@ def _forward_history(candidate, original, evidence, machine):
     }
 
 
+def _terminal_history(candidate, original, evidence, machine):
+    """Only the exact failed, pre-checkpoint *reissued* Recovery2 is eligible."""
+    _, marker, result, accepted = bounded_recovery_paths(forward=True)
+    _bounded_require(not os.path.lexists(accepted))
+    old_grant = _bounded_raw(bounded_recovery_paths(forward=True)[0])
+    reissue, attempt_raw, result_raw = map(_bounded_raw, (forward_reissue_path(), marker, result))
+    prior = _forward_reissued_grant(reissue, old_grant, candidate, evidence, machine, None)
+    old = _bounded_json(attempt_raw)
+    failed = _bounded_json(result_raw)
+    g = {**original, "slot": original["slot"]+"-recovery2", "recovery": original["recovery"]+"-recovery2",
+         "scratch_volume": original["scratch_volume"]+"-recovery2", "reservation": str(marker)}
+    _bounded_require(old == {
+        "kind": "rcat.anyflip.stage.bounded-native-attempt.v1", "candidate": candidate,
+        "rotation_inputs_sha256": g["rotation_inputs_sha256"], "generation": g,
+        "prior_idle_verified": False, "prior_in_memory_work": "unknown", "recovery": prior,
+    } and failed == {
+        "kind": "rcat.anyflip.stage.bounded-native-result.v1", "reservation_sha256": _digest(old),
+        "source_commit": RECOVERY_SOURCE, "image_id": RECOVERY_IMAGE, "prior_idle_verified": False,
+        "prior_in_memory_work": "unknown", "independent_runtime_verification": False,
+        "production_execution_enabled": False, "recovery": prior,
+        "status": "failed_operator_recovery_required", "running_identity_verified": False,
+        "health_verified": False, "failure_phase": "secure_scratch", "failure_class": "unexpected",
+    })
+    return (g, {"recovery2_grant_sha256": _bounded_hash(old_grant),
+                "recovery2_reissue_sha256": _bounded_hash(reissue),
+                "recovery2_attempt_sha256": _bounded_hash(attempt_raw),
+                "recovery2_result_sha256": _bounded_hash(result_raw)},
+            _bounded_utc(_bounded_json(reissue)["grant"]["expires_at"]))
+
+
+def _terminal_grant(raw, candidate, evidence, machine, previous, previous_expiry, now, *, authority=None):
+    """Exact separately issued authorization; never derive a grant from a failure."""
+    envelope = _bounded_json(raw)
+    _bounded_require(type(envelope) is dict and set(envelope) == {"kind", "authority", "grant"}
+                     and envelope["kind"] == TERMINAL_RECOVERY_KIND)
+    selected = envelope["authority"]
+    _bounded_require(type(selected) is dict and set(selected) == {
+        "standing_sha256", "continuity_sha256", "standing_expires"
+    } and all(type(selected[k]) is str and DIGEST.fullmatch(selected[k])
+              and selected[k] != "sha256:"+"0"*64 for k in ("standing_sha256", "continuity_sha256"))
+        and (now is None or (authority is not None and authority == selected)))
+    grant = envelope["grant"]
+    _bounded_require(type(grant) is dict and _bounded_utc(grant["issued_at"]) >= previous_expiry
+                     and _bounded_utc(grant["expires_at"]) <= _bounded_utc(selected["standing_expires"]))
+    binding = _recovery_grant(json.dumps(grant, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii"),
+                              candidate, evidence, machine, now, forward=True)
+    prior_raw = _bounded_raw(forward_reissue_path())
+    old = _bounded_json(prior_raw)
+    _bounded_require(_bounded_hash(prior_raw) == evidence["recovery2_reissue_sha256"]
+                     and old["authority"] == selected
+                     and (binding["data_sha256"], binding["data_bytes"]) ==
+                         (old["grant"]["data_sha256"], old["grant"]["data_bytes"])
+                     and previous["scratch_volume"].endswith("-recovery2"))
+    return {**binding, "generation": TERMINAL_RECOVERY, "grant_sha256": _bounded_hash(raw),
+            "terminal_authority": selected}
+
+
+def _terminal_facts_locked(helpers):
+    candidate, signed, snapshot, evidence, digest, size = _forward_facts_locked(helpers)
+    _, original, pair, _, _ = _failed_recovery_evidence()
+    machine = _recovery_machine()
+    previous, more, expiry = _terminal_history(candidate, original, evidence, machine)
+    _verify_precheckpoint_workspace(previous, pair, signed, candidate)
+    fixed = helpers[0]
+    rows = json.loads(_docker(fixed, ["volume", "inspect", previous["scratch_volume"]]))
+    _bounded_require(type(rows) is list and len(rows) == 1 and type(rows[0]) is dict
+                     and type(rows[0].get("CreatedAt")) is str and 0 < len(rows[0]["CreatedAt"]) <= 64)
+    scratch = _scratch_volume_path(fixed, {"scratch_created_at": rows[0]["CreatedAt"],
+        "rotation_inputs_sha256": _digest(pair)}, volume=previous["scratch_volume"])
+    _no_mount_below(scratch.parent)
+    parent, child = scratch.parent.lstat(), scratch.lstat()
+    _bounded_require(parent.st_uid == parent.st_gid == child.st_uid == child.st_gid == 0
+                     and stat.S_IMODE(parent.st_mode) == 0o700 and stat.S_IMODE(child.st_mode) == 0o755
+                     and not any(scratch.iterdir()) and _bounded_cold_snapshot(fixed, candidate) == snapshot)
+    return candidate, signed, snapshot, {**evidence, **more}, digest, size, previous, expiry
+
+
 def verify_forward_checkpoint(helpers, reservation, result):
     """Independently re-read the retained checkpoint, never the running data volume."""
-    _recovery_history(reservation, result, forward=True)
+    forward = TERMINAL_RECOVERY if reservation.get("recovery", {}).get("generation") == TERMINAL_RECOVERY else True
+    _recovery_history(reservation, result, forward=forward)
     candidate, original, pair, _, _ = _failed_recovery_evidence()
     binding = reservation["recovery"]
     generation = reservation["generation"]
+    suffix = _recovery_suffix(True, forward)
     _bounded_require(generation == {**original,
-        "slot": original["slot"] + "-recovery2", "recovery": original["recovery"] + "-recovery2",
-        "scratch_volume": original["scratch_volume"] + "-recovery2",
-        "reservation": str(bounded_recovery_paths(forward=True)[1])}
+        "slot": original["slot"] + suffix, "recovery": original["recovery"] + suffix,
+        "scratch_volume": original["scratch_volume"] + suffix,
+        "reservation": str(bounded_recovery_paths(forward=forward)[1])}
         and result.get("status") == "stage_rotation_passed")
     local = _load(CODE / "deploy/staging/anyflip-reusable-stage-adapter.py", "forward_checkpoint_readback")
     local.SLOT, local.RECOVERY = Path(generation["slot"]), Path(generation["recovery"])
@@ -1946,6 +2042,58 @@ def bounded_recovery_facts(*, forward=False):
                 "machine_id": _recovery_machine(), "stopped_epoch": candidate["stopped_epoch"],
                 **evidence, "data_sha256": digest, "data_bytes": size,
                 "deployment_executed": False, "execution_authorized": False}
+
+
+def bounded_terminal_facts():
+    """Read-only evidence for a separate owner-reviewed Recovery3 grant."""
+    helpers = _helpers()
+    with _rotation_lock():
+        candidate, _, _, evidence, digest, size, _, _ = _terminal_facts_locked(helpers)
+        grant, marker, result, accepted = bounded_recovery_paths(forward=TERMINAL_RECOVERY)
+        _bounded_require(not any(os.path.lexists(p) for p in (grant, marker, result, accepted)))
+        return {"kind": TERMINAL_RECOVERY_KIND, "target": "rcat-anyflip-stage",
+                "baseline": ANCHOR["source_commit"], "source": RECOVERY_SOURCE,
+                "machine_id": _recovery_machine(), "stopped_epoch": candidate["stopped_epoch"],
+                **evidence, "data_sha256": digest, "data_bytes": size,
+                "execution_authorized": False, "deployment_executed": False}
+
+
+def bounded_terminal_recover(*, check_authority):
+    """At most one fresh slot and attempt, with a distinct protected Grant."""
+    _bounded_require(callable(check_authority))
+    helpers = _helpers()
+    fixed = helpers[0]
+    with _rotation_lock():
+        grant_path, marker, result, accepted = bounded_recovery_paths(forward=TERMINAL_RECOVERY)
+        _bounded_require(not any(os.path.lexists(p) for p in (marker, result, accepted)))
+        raw = _bounded_raw(grant_path)
+        authority = check_authority()
+        machine = _recovery_machine()
+        candidate, signed, snapshot, evidence, digest, size, previous, expiry = _terminal_facts_locked(helpers)
+        binding = _terminal_grant(raw, candidate, evidence, machine, previous, expiry,
+                                  datetime.now(timezone.utc), authority=authority)
+        _bounded_require((binding["data_sha256"], binding["data_bytes"]) == (digest, size))
+        generation = _bounded_generation(fixed, candidate, signed, recovery=True, forward=TERMINAL_RECOVERY)
+        _bounded_require(Path(generation["reservation"]) == marker)
+
+        def recheck(reservation=None, *, stopped=True):
+            fresh, first, _, _, history = _failed_recovery_evidence()
+            _, prior = _forward_history(candidate, first, history, machine)
+            prior2, more, end = _terminal_history(candidate, first, {**history, **prior}, machine)
+            _bounded_require(fresh == candidate and {**history, **prior, **more} == evidence
+                and (prior2, end) == (previous, expiry) and check_authority() == authority
+                and _accepted_baseline() == (ANCHOR, ANCHOR_SLOT, BOUNDED_PREFIX)
+                and _bounded_raw(grant_path) == raw and _recovery_machine() == machine
+                and _terminal_grant(raw, candidate, evidence, machine, previous, expiry,
+                                    datetime.now(timezone.utc), authority=authority) == binding
+                and (not os.path.lexists(marker) if reservation is None else _read(marker) == reservation)
+                and not os.path.lexists(result) and not os.path.lexists(accepted))
+            if stopped:
+                _bounded_require(_bounded_cold_snapshot(fixed, candidate) == snapshot)
+        recheck()
+        report = {"candidate": candidate, "signed_pair": signed, "fresh_generation": generation,
+                  "status": "custody_and_stopped_baseline_verified"}
+        return _bounded_execute_locked(helpers, report, recheck, recovery=binding)
 
 
 def bounded_recover(*, forward=False, check_authority=None):
