@@ -590,7 +590,7 @@ def _scratch_volume(fixed, request):
     return path
 
 
-def _prepare_bounded_scratch(fixed, request, source, recheck, *, recovery=False):
+def _prepare_bounded_scratch(fixed, request, source, recheck, *, recovery=False, forward=False):
     """Tighten only a newly created, candidate-bound empty local volume.
 
     Called once after the durable reservation and successful Docker create.
@@ -598,8 +598,9 @@ def _prepare_bounded_scratch(fixed, request, source, recheck, *, recovery=False)
     Never use on a consumed generation or as an operator repair command.
     """
     _bounded_require(type(source) is str and re.fullmatch(r"[0-9a-f]{40}", source)
-                     and (not recovery or source == RECOVERY_SOURCE)
-                     and SCRATCH_VOLUME == "rcat-anyflip-stage-bounded-" + source + ("-recovery1" if recovery else "")
+                     and (not (recovery or forward) or source == RECOVERY_SOURCE)
+                     and (not forward or recovery)
+                     and SCRATCH_VOLUME == "rcat-anyflip-stage-bounded-" + source + _recovery_suffix(recovery, forward)
                      and request["scratch_volume"] == SCRATCH_VOLUME
                      and SCRATCH_VOLUME != fixed.VOLUME)
     recheck()
@@ -1022,6 +1023,16 @@ RECOVERY_ARCHIVE = "sha256:3f29d77670ab83e9fbc9fdee7882e07a318e10931c94a30da539d
 RECOVERY_IMAGE = "sha256:cdc4aa190e13f6c5ea04dbac47edfccb36d65060f5bedca30f2e3b79dc50b5ae"
 RECOVERY_WRAPPER = "sha256:35e46b9eec7ef4dfde5f533476b3811117e5c628eef048dc8732fbb7b77695d7"
 RECOVERY_KIND = "rcat.anyflip.stage.bounded-precheckpoint-recovery.v1"
+FORWARD_RECOVERY_CONTRACT = True
+FORWARD_RECOVERY_KIND = "rcat.anyflip.stage.bounded-precheckpoint-forward-recovery.v1"
+
+
+def _recovery_suffix(recovery, forward=False):
+    return "-recovery2" if forward else ("-recovery1" if recovery else "")
+
+
+def _recovery_journal(recovery, forward=False):
+    return _recovery_suffix(recovery, forward).replace("-", ".", 1)
 RECOVERY_SCRATCH_CREATED = "2026-12-17T19:40:42+07:00"
 
 
@@ -1040,19 +1051,21 @@ def _accepted_baseline():
     while True:
         prefix = "anyflip-bounded-" + entry["source_commit"]
         accepted = BOUNDED_POLICY.with_name(prefix + ".accepted.json")
-        recovery = entry == ANCHOR and os.path.lexists(
-            BOUNDED_POLICY.with_name(prefix + ".recovery1.accepted.json"))
+        settled_recoveries = ([path for path in (bounded_recovery_paths()[3], bounded_recovery_paths(forward=True)[3])
+                               if os.path.lexists(path)] if entry == ANCHOR else [])
+        recovery = bool(settled_recoveries)
+        forward = recovery and settled_recoveries[0] == bounded_recovery_paths(forward=True)[3]
         if recovery:
-            _bounded_require(not os.path.lexists(accepted))
-            accepted = BOUNDED_POLICY.with_name(prefix + ".recovery1.accepted.json")
+            _bounded_require(len(settled_recoveries) == 1 and not os.path.lexists(accepted))
+            accepted = settled_recoveries[0]
         if not os.path.lexists(accepted):
             return entry, slot, prefix
-        journal_prefix = prefix + (".recovery1" if recovery else "")
+        journal_prefix = prefix + _recovery_journal(recovery, forward)
         marker = accepted.with_name(journal_prefix + ".native-attempt.json")
         reservation = _read(marker)
         result = _read(accepted.with_name(journal_prefix + ".native-result.json"))
         if recovery:
-            _recovery_history(reservation, result)
+            _recovery_history(reservation, result, forward=forward)
         else:
             _bounded_require("recovery" not in reservation and "recovery" not in result)
         ack = _read(accepted)
@@ -1074,7 +1087,7 @@ def _accepted_baseline():
                          and ack["comment_id"] > 0 and ack["comment_id"] not in reports
                          and _digest(ack["receipt"]) == _digest(dict(result, independent_runtime_verification=True,
                              stage_app_actor_id=354878936, target="anyflip-downloader")))
-        slot = ANCHOR_SLOT.parent / (prefix + "-" + source + ("-recovery1" if recovery else ""))
+        slot = ANCHOR_SLOT.parent / (prefix + "-" + source + _recovery_suffix(recovery, forward))
         gen = reservation["generation"]
         _bounded_require(gen["slot"] == str(slot) and gen["reservation"] == str(marker))
         _protected_dir(slot, private=True)
@@ -1342,7 +1355,7 @@ def _bounded_cold_snapshot(fixed, candidate):
             "docker_volume_boundary_observed": True, "exclusive_maintenance_verified": False}
 
 
-def _bounded_generation(fixed, candidate, pair, *, recovery=False):
+def _bounded_generation(fixed, candidate, pair, *, recovery=False, forward=False):
     """Plan a new candidate-bound generation without provisioning anything.
 
     The fixed baseline marker is shared by ALL candidate generations, so a
@@ -1355,10 +1368,10 @@ def _bounded_generation(fixed, candidate, pair, *, recovery=False):
     _bounded_require(pair["rotation_inputs"]["from"] == BOUNDED_BASELINE
                      and pair["rotation_inputs"]["to"]["source_commit"] == source
                      and pair["rotation_inputs_sha256"] == _digest(pair["rotation_inputs"]))
-    if recovery:
-        _bounded_require(BOUNDED_BASELINE == ANCHOR and source == RECOVERY_SOURCE)
-    suffix = "-recovery1" if recovery else ""
-    journal = BOUNDED_PREFIX + (".recovery1" if recovery else "")
+    if recovery or forward:
+        _bounded_require(recovery and BOUNDED_BASELINE == ANCHOR and source == RECOVERY_SOURCE)
+    suffix = _recovery_suffix(recovery, forward)
+    journal = BOUNDED_PREFIX + _recovery_journal(recovery, forward)
     name = BOUNDED_PREFIX + "-" + source + suffix
     slot, snapshot = SLOT.parent / name, RECOVERY.parent / name
     scratch = "rcat-anyflip-stage-bounded-" + source + suffix
@@ -1476,10 +1489,13 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
                      and report.get("status") == "custody_and_stopped_baseline_verified")
     signed = report["signed_pair"]
     pair = signed["rotation_inputs"]
-    gen = _bounded_generation(fixed, candidate, signed, recovery=True) if recovery else _bounded_generation(fixed, candidate, signed)
+    forward = bool(recovery and recovery.get("generation") == "recovery2")
+    gen = (_bounded_generation(fixed, candidate, signed, recovery=True, forward=True) if forward else
+           _bounded_generation(fixed, candidate, signed, recovery=True) if recovery else
+           _bounded_generation(fixed, candidate, signed))
     _bounded_require(gen == report["fresh_generation"])
     marker = Path(gen["reservation"])
-    result_path = marker.with_name(BOUNDED_PREFIX + (".recovery1" if recovery else "") + ".native-result.json")
+    result_path = marker.with_name(BOUNDED_PREFIX + _recovery_journal(bool(recovery), forward) + ".native-result.json")
     reservation = {"kind": "rcat.anyflip.stage.bounded-native-attempt.v1",
                    "candidate": candidate, "rotation_inputs_sha256": _digest(pair),
                    "generation": gen, "prior_idle_verified": False,
@@ -1506,11 +1522,13 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
         facts["recovery"] = recovery
     activated = False
     context = None
+    phase = "provision_directories"
     try:
         recheck(reservation)
         for directory in (a.SLOT, a.RECOVERY, a.SLOT / "inputs", a.SLOT / "import-preparation"):
             recheck(reservation)
             _bounded_new_dir(directory)
+        phase = "copy_signed_inputs"
         custody = L3_ROOT / ("anyflip-" + candidate["pins_digest"][7:])
         for side, source_dir, bundle_name, bundle_digest in (
                 ("from", SLOT / "inputs", pair["from"]["filename"] + ".attestation.jsonl",
@@ -1525,6 +1543,7 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
                            destination=a.SLOT / "inputs" / (entry["filename"] + ".attestation.jsonl"))
         a._write_once(a.SLOT / "inputs/rotation.json", pair)
         recheck(reservation)
+        phase = "create_scratch"
         scratch = a.SCRATCH_VOLUME
         _bounded_require(scratch not in _docker(fixed, ["volume", "ls", "--format", "{{.Name}}"]).splitlines())
         _bounded_require(_docker(fixed, ["volume", "create", "--driver", "local",
@@ -1539,15 +1558,20 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
                    "rotation_inputs_sha256": _digest(pair),
                    "scratch_volume": scratch, "scratch_created_at": rows[0]["CreatedAt"],
                    "maintenance": MAINTENANCE, "prior_work_acknowledgement": PRESERVATION_ACK}
+        phase = "secure_scratch"
         a._prepare_bounded_scratch(fixed, request, candidate["source_commit"],
-                                   lambda: recheck(reservation), recovery=bool(recovery))
+                                   lambda: recheck(reservation), recovery=bool(recovery),
+                                   **({"forward": True} if forward else {}))
+        phase = "checkpoint_intent"
         a._write_once(a.SLOT / "checkpoint-intent.json", request)
         recheck(reservation)
+        phase = "preserve_stopped_data"
         receipt = checkpoint._produce(a, helpers, expected_stopped_epoch=candidate["stopped_epoch"])
         if recovery:
             _bounded_require((receipt["data_sha256"], receipt["bytes"]) ==
                              (recovery["data_sha256"], recovery["data_bytes"]))
         recheck(reservation)
+        phase = "prepare_verified_import"
         intent = {"schema_version": 1, "kind": "rcat.anyflip.stage.rotation_intent",
                   "application": APP, "environment": "staging",
                   "rotation_inputs_sha256": _digest(pair), "backup_receipt_sha256": _digest(receipt),
@@ -1574,13 +1598,14 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
         a._ready(helpers, context)
         _bounded_require(a._context(helpers) == context)
         recheck(reservation)
+        phase = "start_and_verify_candidate"
         activated = True
         a._compose(fixed, "start", pair["to"])
         a._stage(fixed, [pair["to"]])
         a._idle(fixed)
         _bounded_require(a._context(helpers) == context)
         recheck(reservation, stopped=False)
-    except Exception:
+    except Exception as exc:
         # Preserve every partial generation. Only stop a positively identified
         # failed candidate; never restart the old baseline or restore live data.
         if activated and context is not None:
@@ -1589,26 +1614,32 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
                     a._stop_preservation_candidate(helpers, context[0])
             except Exception:
                 pass
+        # Fixed identifiers only; exception strings can contain host data or credentials.
+        if forward:
+            failure = ("policy_refused" if isinstance(exc, RotationRefused) else
+                       "local_io" if isinstance(exc, OSError) else
+                       "command_failed" if isinstance(exc, subprocess.SubprocessError) else "unexpected")
+            facts.update(failure_phase=phase, failure_class=failure)
         _write_once(result_path, {**facts, "status": "failed_operator_recovery_required",
                                   "running_identity_verified": False, "health_verified": False})
         raise RotationRefused("bounded stopped rotation failed; preserve native attempt") from None
     result = {**facts, "status": "stage_rotation_passed",
               "running_identity_verified": True, "health_verified": True}
+    if forward:
+        result["checkpoint_receipt_sha256"] = _digest(receipt)
     # Publication failure never causes a second native execution.
     _write_once(result_path, result)
     return result
 
 
-def bounded_recovery_paths():
-    prefix = "anyflip-bounded-" + ANCHOR["source_commit"]
-    return (BOUNDED_POLICY.with_name(prefix + ".recovery1-grant.json"),
-            BOUNDED_POLICY.with_name(prefix + ".recovery1.native-attempt.json"),
-            BOUNDED_POLICY.with_name(prefix + ".recovery1.native-result.json"),
-            BOUNDED_POLICY.with_name(prefix + ".recovery1.accepted.json"))
+def bounded_recovery_paths(*, forward=False):
+    prefix = "anyflip-bounded-" + ANCHOR["source_commit"] + _recovery_journal(True, forward)
+    return tuple(BOUNDED_POLICY.with_name(prefix + suffix) for suffix in
+                 ("-grant.json", ".native-attempt.json", ".native-result.json", ".accepted.json"))
 
 
 def _recovery_accepted():
-    return os.path.lexists(bounded_recovery_paths()[3])
+    return any(os.path.lexists(bounded_recovery_paths(forward=forward)[3]) for forward in (False, True))
 
 
 def _failed_recovery_evidence():
@@ -1691,10 +1722,11 @@ def _failed_recovery_evidence():
                                           for key, raw in records.items()}
 
 
-def _recovery_grant(raw, candidate, evidence, machine, now):
+def _recovery_grant(raw, candidate, evidence, machine, now, *, forward=False):
     """Separate exact root-local approval; a failed attempt/expired grant is not authority."""
     grant = _bounded_json(raw)
-    expected = {"kind": RECOVERY_KIND, "target": "rcat-anyflip-stage", "enabled": True,
+    expected = {"kind": FORWARD_RECOVERY_KIND if forward else RECOVERY_KIND,
+                "target": "rcat-anyflip-stage", "enabled": True,
                 "revoked": False, "execution_authorized": True, "machine_id": machine,
                 "baseline": ANCHOR["source_commit"], "source": RECOVERY_SOURCE,
                 "stopped_epoch": candidate["stopped_epoch"], "maintenance": MAINTENANCE,
@@ -1712,6 +1744,7 @@ def _recovery_grant(raw, candidate, evidence, machine, now):
                      and grant["enabled"] is True and grant["revoked"] is False
                      and grant["execution_authorized"] is True)
     return {"grant_sha256": _bounded_hash(raw), **evidence,
+            **({"generation": "recovery2"} if forward else {}),
             "data_sha256": grant["data_sha256"], "data_bytes": grant["data_bytes"]}
 
 
@@ -1719,29 +1752,22 @@ def _recovery_machine():
     return _bounded_raw(Path("/etc/machine-id"), mode=(0o444, 0o644), limit=64).decode("ascii").strip()
 
 
-def _recovery_history(reservation, result):
-    """Verify both immutable generations when following a settled recovery."""
-    candidate, _, _, _, evidence = _failed_recovery_evidence()
-    grant = _bounded_raw(bounded_recovery_paths()[0])
-    binding = _recovery_grant(grant, candidate, evidence, _recovery_machine(), None)
+def _recovery_history(reservation, result, *, forward=False):
+    """Verify the retained generations when following a settled recovery."""
+    candidate, old, _, _, evidence = _failed_recovery_evidence()
+    machine = _recovery_machine()
+    if forward:
+        _, prior = _forward_history(candidate, old, evidence, machine)
+        evidence = {**evidence, **prior}
+    grant = _bounded_raw(bounded_recovery_paths(forward=forward)[0])
+    binding = _recovery_grant(grant, candidate, evidence, machine, None, forward=forward)
     _bounded_require(reservation["candidate"] == candidate
                      and reservation.get("recovery") == result.get("recovery") == binding
                      and result.get("reservation_sha256") == _digest(reservation))
 
 
-def _recovery_facts_locked(helpers):
-    fixed, _, verifier = helpers
-    _bounded_require(_accepted_baseline() == (ANCHOR, ANCHOR_SLOT,
-                        "anyflip-bounded-" + ANCHOR["source_commit"])
-                     and BOUNDED_BASELINE == ANCHOR and SLOT == ANCHOR_SLOT)
-    candidate, old, pair, custody, evidence = _failed_recovery_evidence()
-    _host(fixed)
-    _image(fixed, ANCHOR, strict=True)
-    snapshot = _bounded_cold_snapshot(fixed, candidate)
-    signed = _bounded_signed_pair(candidate, verifier)
-    _bounded_verified_archive(custody, candidate, verifier)
-    _bounded_require(signed["rotation_inputs"] == pair)
-    old_slot, old_snapshot = Path(old["slot"]), Path(old["recovery"])
+def _verify_precheckpoint_workspace(generation, pair, signed, candidate):
+    old_slot, old_snapshot = Path(generation["slot"]), Path(generation["recovery"])
     for path in (old_slot, old_slot/"inputs", old_slot/"import-preparation", old_snapshot):
         _protected_dir(path, private=True)
         _no_mount_below(path)
@@ -1757,6 +1783,105 @@ def _recovery_facts_locked(helpers):
         entry = pair[side]
         importer._file(old_slot/"inputs"/entry["filename"], entry["archive_digest"], importer.LIMIT)
         importer._file(old_slot/"inputs"/(entry["filename"]+".attestation.jsonl"), bundle_digest, importer.BUNDLE_LIMIT)
+
+
+def _forward_history(candidate, original, evidence, machine):
+    """Preserve Recovery1 exactly; its grant is historical, never reusable."""
+    grant_path, attempt_path, result_path, accepted = bounded_recovery_paths()
+    _bounded_require(not os.path.lexists(accepted))
+    grant_raw, attempt_raw, result_raw = (
+        _bounded_raw(path) for path in (grant_path, attempt_path, result_path))
+    prior_binding = _recovery_grant(grant_raw, candidate, evidence, machine, None)
+    prior = {**original, "slot": original["slot"] + "-recovery1",
+             "recovery": original["recovery"] + "-recovery1",
+             "scratch_volume": original["scratch_volume"] + "-recovery1",
+             "reservation": str(attempt_path)}
+    reservation, result = _bounded_json(attempt_raw), _bounded_json(result_raw)
+    _bounded_require(reservation == {
+        "kind": "rcat.anyflip.stage.bounded-native-attempt.v1",
+        "candidate": candidate, "rotation_inputs_sha256": prior["rotation_inputs_sha256"],
+        "generation": prior, "prior_idle_verified": False, "prior_in_memory_work": "unknown",
+        "recovery": prior_binding,
+    } and result == {
+        "kind": "rcat.anyflip.stage.bounded-native-result.v1",
+        "reservation_sha256": _digest(reservation), "source_commit": RECOVERY_SOURCE,
+        "image_id": RECOVERY_IMAGE, "prior_idle_verified": False, "prior_in_memory_work": "unknown",
+        "independent_runtime_verification": False, "production_execution_enabled": False,
+        "recovery": prior_binding, "status": "failed_operator_recovery_required",
+        "running_identity_verified": False, "health_verified": False,
+    })
+    return prior, {
+        "recovery1_grant_sha256": _bounded_hash(grant_raw),
+        "recovery1_attempt_sha256": _bounded_hash(attempt_raw),
+        "recovery1_result_sha256": _bounded_hash(result_raw),
+    }
+
+
+def verify_forward_checkpoint(helpers, reservation, result):
+    """Independently re-read the retained checkpoint, never the running data volume."""
+    _recovery_history(reservation, result, forward=True)
+    candidate, original, pair, _, _ = _failed_recovery_evidence()
+    binding = reservation["recovery"]
+    generation = reservation["generation"]
+    _bounded_require(generation == {**original,
+        "slot": original["slot"] + "-recovery2", "recovery": original["recovery"] + "-recovery2",
+        "scratch_volume": original["scratch_volume"] + "-recovery2",
+        "reservation": str(bounded_recovery_paths(forward=True)[1])}
+        and result.get("status") == "stage_rotation_passed")
+    local = _load(CODE / "deploy/staging/anyflip-reusable-stage-adapter.py", "forward_checkpoint_readback")
+    local.SLOT, local.RECOVERY = Path(generation["slot"]), Path(generation["recovery"])
+    local.SCRATCH_VOLUME = generation["scratch_volume"]
+    fixed, snap, _ = helpers
+    intent = local._read(local.SLOT / "intent.json")
+    receipt = local._backup(fixed, snap, intent, pair["from"])
+    _bounded_require(_digest(receipt) == result.get("checkpoint_receipt_sha256")
+                     and receipt["kind"] == PRESERVATION_KIND
+                     and receipt["stopped_epoch"] == candidate["stopped_epoch"]
+                     and receipt["rotation_inputs_sha256"] == generation["rotation_inputs_sha256"]
+                     and (receipt["data_sha256"], receipt["bytes"]) ==
+                         (binding["data_sha256"], binding["data_bytes"]))
+
+
+def _forward_facts_locked(helpers):
+    candidate, signed, snapshot, evidence, digest, size = _recovery_facts_locked(helpers)
+    recorded_candidate, original, pair, _, readback = _failed_recovery_evidence()
+    _bounded_require(recorded_candidate == candidate and readback == evidence)
+    machine = _recovery_machine()
+    prior, prior_evidence = _forward_history(candidate, original, evidence, machine)
+    _verify_precheckpoint_workspace(prior, pair, signed, candidate)
+    # Do not reuse or tighten the old Docker volume. It only explains the
+    # failure boundary; verify that it is still empty, local and unmounted.
+    fixed = helpers[0]
+    rows = json.loads(_docker(fixed, ["volume", "inspect", prior["scratch_volume"]]))
+    _bounded_require(type(rows) is list and len(rows) == 1 and type(rows[0]) is dict
+                     and type(rows[0].get("CreatedAt")) is str and 0 < len(rows[0]["CreatedAt"]) <= 64)
+    scratch = _scratch_volume_path(fixed, {"scratch_created_at": rows[0]["CreatedAt"],
+        "rotation_inputs_sha256": _digest(pair)}, volume=prior["scratch_volume"])
+    _no_mount_below(scratch.parent)
+    parent, data = scratch.parent.lstat(), scratch.lstat()
+    _bounded_require(parent.st_uid == parent.st_gid == data.st_uid == data.st_gid == 0
+                     and stat.S_IMODE(parent.st_mode) in (0o700, 0o701)
+                     and stat.S_IMODE(data.st_mode) == 0o755 and not any(scratch.iterdir()))
+    prior_binding = _recovery_grant(_bounded_raw(bounded_recovery_paths()[0]), candidate, evidence, machine, None)
+    _bounded_require((prior_binding["data_sha256"], prior_binding["data_bytes"]) == (digest, size)
+                     and _forward_history(candidate, original, evidence, machine) == (prior, prior_evidence)
+                     and _bounded_cold_snapshot(fixed, candidate) == snapshot)
+    return candidate, signed, snapshot, {**evidence, **prior_evidence}, digest, size
+
+
+def _recovery_facts_locked(helpers):
+    fixed, _, verifier = helpers
+    _bounded_require(_accepted_baseline() == (ANCHOR, ANCHOR_SLOT,
+                        "anyflip-bounded-" + ANCHOR["source_commit"])
+                     and BOUNDED_BASELINE == ANCHOR and SLOT == ANCHOR_SLOT)
+    candidate, old, pair, custody, evidence = _failed_recovery_evidence()
+    _host(fixed)
+    _image(fixed, ANCHOR, strict=True)
+    snapshot = _bounded_cold_snapshot(fixed, candidate)
+    signed = _bounded_signed_pair(candidate, verifier)
+    _bounded_verified_archive(custody, candidate, verifier)
+    _bounded_require(signed["rotation_inputs"] == pair)
+    _verify_precheckpoint_workspace(old, pair, signed, candidate)
     scratch = _scratch_volume_path(fixed, {
         "scratch_created_at": RECOVERY_SCRATCH_CREATED, "rotation_inputs_sha256": _digest(pair)},
         volume=old["scratch_volume"])
@@ -1771,37 +1896,50 @@ def _recovery_facts_locked(helpers):
     return candidate, signed, snapshot, evidence, data_digest, data_bytes
 
 
-def bounded_recovery_facts():
+def bounded_recovery_facts(*, forward=False):
     """Root-only readback for separate owner review; no grant or reservation writes."""
     helpers = _helpers()
     with _rotation_lock():
-        candidate, _, _, evidence, digest, size = _recovery_facts_locked(helpers)
-        return {"kind": RECOVERY_KIND, "target": "rcat-anyflip-stage",
+        facts = _forward_facts_locked if forward else _recovery_facts_locked
+        candidate, _, _, evidence, digest, size = facts(helpers)
+        return {"kind": FORWARD_RECOVERY_KIND if forward else RECOVERY_KIND,
+                "target": "rcat-anyflip-stage",
                 "baseline": ANCHOR["source_commit"], "source": RECOVERY_SOURCE,
                 "machine_id": _recovery_machine(), "stopped_epoch": candidate["stopped_epoch"],
                 **evidence, "data_sha256": digest, "data_bytes": size,
                 "deployment_executed": False, "execution_authorized": False}
 
 
-def bounded_recover():
-    """One independently enrolled recovery of the exact failed pre-checkpoint generation."""
+def bounded_recover(*, forward=False, check_authority=None):
+    """One independently enrolled recovery; a forward generation is never a retry."""
+    if forward:
+        _bounded_require(callable(check_authority))
     helpers = _helpers()
     fixed = helpers[0]
     with _rotation_lock():
-        grant_path, marker, result, accepted = bounded_recovery_paths()
+        grant_path, marker, result, accepted = bounded_recovery_paths(forward=True) if forward else bounded_recovery_paths()
         _bounded_require(not any(os.path.lexists(p) for p in (marker, result, accepted)))
         raw = _bounded_raw(grant_path)
         machine = _recovery_machine()
-        candidate, signed, snapshot, evidence, digest, size = _recovery_facts_locked(helpers)
-        binding = _recovery_grant(raw, candidate, evidence, machine, datetime.now(timezone.utc))
+        facts = _forward_facts_locked if forward else _recovery_facts_locked
+        candidate, signed, snapshot, evidence, digest, size = facts(helpers)
+        binding = _recovery_grant(raw, candidate, evidence, machine, datetime.now(timezone.utc), forward=forward)
         _bounded_require((binding["data_sha256"], binding["data_bytes"]) == (digest, size))
-        generation = _bounded_generation(fixed, candidate, signed, recovery=True)
+        generation = (_bounded_generation(fixed, candidate, signed, recovery=True, forward=True)
+                      if forward else _bounded_generation(fixed, candidate, signed, recovery=True))
         _bounded_require(Path(generation["reservation"]) == marker)
+
         def recheck(reservation=None, *, stopped=True):
+            current_candidate, old, _, _, original_evidence = _failed_recovery_evidence()
+            retained = original_evidence
+            if forward:
+                check_authority()
+                _, prior_evidence = _forward_history(candidate, old, original_evidence, machine)
+                retained = {**original_evidence, **prior_evidence}
             _bounded_require(_accepted_baseline() == (ANCHOR, ANCHOR_SLOT, BOUNDED_PREFIX)
                 and _bounded_raw(grant_path) == raw and _recovery_machine() == machine
-                and _failed_recovery_evidence()[-1] == evidence
-                and _recovery_grant(raw, candidate, evidence, machine, datetime.now(timezone.utc)) == binding
+                and current_candidate == candidate and retained == evidence
+                and _recovery_grant(raw, candidate, evidence, machine, datetime.now(timezone.utc), forward=forward) == binding
                 and (not os.path.lexists(marker) if reservation is None else _read(marker) == reservation)
                 and not os.path.lexists(result) and not os.path.lexists(accepted))
             if stopped:
