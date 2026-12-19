@@ -1024,6 +1024,8 @@ RECOVERY_IMAGE = "sha256:cdc4aa190e13f6c5ea04dbac47edfccb36d65060f5bedca30f2e3b7
 RECOVERY_WRAPPER = "sha256:35e46b9eec7ef4dfde5f533476b3811117e5c628eef048dc8732fbb7b77695d7"
 RECOVERY_KIND = "rcat.anyflip.stage.bounded-precheckpoint-recovery.v1"
 FORWARD_RECOVERY_CONTRACT = True
+FORWARD_REISSUE_CONTRACT = True
+FORWARD_REISSUE_KIND = "rcat.anyflip.stage.recovery2-reissue.v1"
 FORWARD_RECOVERY_KIND = "rcat.anyflip.stage.bounded-precheckpoint-forward-recovery.v1"
 
 
@@ -1748,6 +1750,38 @@ def _recovery_grant(raw, candidate, evidence, machine, now, *, forward=False):
             "data_sha256": grant["data_sha256"], "data_bytes": grant["data_bytes"]}
 
 
+def forward_reissue_path():
+    """The only successor grant location; native attempt/result paths are unchanged."""
+    original = bounded_recovery_paths(forward=True)[0]
+    return original.with_name(original.name.removesuffix("-grant.json") + "-reissue.json")
+
+
+def _forward_reissued_grant(raw, original, candidate, evidence, machine, now, *, authority=None):
+    envelope = _bounded_json(raw)
+    _bounded_require(type(envelope) is dict and set(envelope) == {
+        "kind", "previous_grant_sha256", "authority", "grant"
+    } and envelope["kind"] == FORWARD_REISSUE_KIND
+        and envelope["previous_grant_sha256"] == _bounded_hash(original))
+    binding = envelope["authority"]
+    _bounded_require(type(binding) is dict and set(binding) == {
+        "standing_sha256", "continuity_sha256", "standing_expires"
+    } and all(type(binding[k]) is str and DIGEST.fullmatch(binding[k])
+              and binding[k] != "sha256:" + "0"*64
+              for k in ("standing_sha256", "continuity_sha256"))
+        and (now is None or (authority is not None and binding == authority)))
+    prior = _recovery_grant(original, candidate, evidence, machine, None, forward=True)
+    previous_end = _bounded_utc(_bounded_json(original)["expires_at"])
+    grant = envelope["grant"]
+    _bounded_require(type(grant) is dict and _bounded_utc(grant["issued_at"]) >= previous_end
+                     and _bounded_utc(grant["expires_at"]) <= _bounded_utc(binding["standing_expires"]))
+    approved = _recovery_grant(json.dumps(grant, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii"), candidate, evidence, machine, now, forward=True)
+    _bounded_require((approved["data_sha256"], approved["data_bytes"])
+                     == (prior["data_sha256"], prior["data_bytes"]))
+    return {**approved, "grant_sha256": _bounded_hash(raw), "reissue": {
+        "previous_grant_sha256": _bounded_hash(original), **binding,
+    }}
+
+
 def _recovery_machine():
     return _bounded_raw(Path("/etc/machine-id"), mode=(0o444, 0o644), limit=64).decode("ascii").strip()
 
@@ -1760,7 +1794,11 @@ def _recovery_history(reservation, result, *, forward=False):
         _, prior = _forward_history(candidate, old, evidence, machine)
         evidence = {**evidence, **prior}
     grant = _bounded_raw(bounded_recovery_paths(forward=forward)[0])
-    binding = _recovery_grant(grant, candidate, evidence, machine, None, forward=forward)
+    if forward and "reissue" in reservation.get("recovery", {}):
+        binding = _forward_reissued_grant(
+            _bounded_raw(forward_reissue_path()), grant, candidate, evidence, machine, None)
+    else:
+        binding = _recovery_grant(grant, candidate, evidence, machine, None, forward=forward)
     _bounded_require(reservation["candidate"] == candidate
                      and reservation.get("recovery") == result.get("recovery") == binding
                      and result.get("reservation_sha256") == _digest(reservation))
@@ -1919,11 +1957,25 @@ def bounded_recover(*, forward=False, check_authority=None):
     with _rotation_lock():
         grant_path, marker, result, accepted = bounded_recovery_paths(forward=True) if forward else bounded_recovery_paths()
         _bounded_require(not any(os.path.lexists(p) for p in (marker, result, accepted)))
-        raw = _bounded_raw(grant_path)
+        original_grant = _bounded_raw(grant_path)
+        authority = check_authority() if forward else None
+        reissued = authority is not None
+        reissue_path = forward_reissue_path() if reissued else None
+        if forward and not reissued:
+            _bounded_require(not os.path.lexists(forward_reissue_path()))
+        raw = _bounded_raw(reissue_path) if reissued else original_grant
         machine = _recovery_machine()
         facts = _forward_facts_locked if forward else _recovery_facts_locked
         candidate, signed, snapshot, evidence, digest, size = facts(helpers)
-        binding = _recovery_grant(raw, candidate, evidence, machine, datetime.now(timezone.utc), forward=forward)
+        def current_binding():
+            now = datetime.now(timezone.utc)
+            if reissued:
+                _bounded_require(_bounded_raw(reissue_path) == raw and check_authority() == authority)
+                return _forward_reissued_grant(raw, original_grant, candidate, evidence, machine, now,
+                                               authority=authority)
+            return _recovery_grant(raw, candidate, evidence, machine, now, forward=forward)
+
+        binding = current_binding()
         _bounded_require((binding["data_sha256"], binding["data_bytes"]) == (digest, size))
         generation = (_bounded_generation(fixed, candidate, signed, recovery=True, forward=True)
                       if forward else _bounded_generation(fixed, candidate, signed, recovery=True))
@@ -1933,13 +1985,13 @@ def bounded_recover(*, forward=False, check_authority=None):
             current_candidate, old, _, _, original_evidence = _failed_recovery_evidence()
             retained = original_evidence
             if forward:
-                check_authority()
+                _bounded_require(check_authority() == authority)
                 _, prior_evidence = _forward_history(candidate, old, original_evidence, machine)
                 retained = {**original_evidence, **prior_evidence}
             _bounded_require(_accepted_baseline() == (ANCHOR, ANCHOR_SLOT, BOUNDED_PREFIX)
-                and _bounded_raw(grant_path) == raw and _recovery_machine() == machine
+                and _bounded_raw(grant_path) == original_grant and _recovery_machine() == machine
                 and current_candidate == candidate and retained == evidence
-                and _recovery_grant(raw, candidate, evidence, machine, datetime.now(timezone.utc), forward=forward) == binding
+                and current_binding() == binding
                 and (not os.path.lexists(marker) if reservation is None else _read(marker) == reservation)
                 and not os.path.lexists(result) and not os.path.lexists(accepted))
             if stopped:
