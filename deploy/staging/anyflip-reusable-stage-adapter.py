@@ -1618,7 +1618,12 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
                 pass
         # Fixed identifiers only; exception strings can contain host data or credentials.
         if forward:
-            failure = ("policy_refused" if isinstance(exc, RotationRefused) else
+            # The loaded adapter has its own RotationRefused class identity.
+            # Preserve the non-retry result and classify without leaking messages.
+            loaded_refusal = getattr(a, "RotationRefused", None)
+            policy_refused = isinstance(exc, RotationRefused) or (
+                isinstance(loaded_refusal, type) and isinstance(exc, loaded_refusal))
+            failure = ("policy_refused" if policy_refused else
                        "local_io" if isinstance(exc, OSError) else
                        "command_failed" if isinstance(exc, subprocess.SubprocessError) else "unexpected")
             facts.update(failure_phase=phase, failure_class=failure)

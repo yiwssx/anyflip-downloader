@@ -702,6 +702,46 @@ class PrecheckpointRecoveryTests(unittest.TestCase):
             self.assertEqual(json.loads(outcome.read_text())["failure_class"], "local_io")
             self.assertNotIn("not-for-the-receipt", outcome.read_text())
 
+    def test_loaded_scratch_policy_refusal_is_not_reported_as_unexpected(self):
+        # The exact adapter is loaded into a second module instance in production.
+        isolated_spec = importlib.util.spec_from_file_location("isolated_test_adapter", SCRIPT)
+        child = importlib.util.module_from_spec(isolated_spec)
+        isolated_spec.loader.exec_module(child)
+        self.assertIsNot(child.RotationRefused, adapter.RotationRefused)
+        candidate = {"source_commit": adapter.RECOVERY_SOURCE, "image_id": adapter.RECOVERY_IMAGE,
+                     "pins_digest": "sha256:" + "3"*64, "bundle_digest": "sha256:"+"4"*64, "execution_authorized": True, "stopped_epoch": EPOCH}
+        entry = {"filename": "fixture.tar", "archive_digest": "sha256:"+"5"*64}
+        pair = {"from": entry, "to": entry}
+        signed = {"rotation_inputs": pair, "rotation_inputs_sha256": adapter._digest(pair),
+                  "baseline_bundle_digest": "sha256:"+"6"*64}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root/(adapter.BOUNDED_PREFIX+".recovery2.native-attempt.json")
+            result = root/(adapter.BOUNDED_PREFIX+".recovery2.native-result.json")
+            gen = {"slot": str(root/"slot"), "recovery": str(root/"checkpoint"), "reservation": str(marker),
+                   "scratch_volume": "fixture-volume"}
+            report = {"candidate": candidate, "signed_pair": signed, "fresh_generation": gen,
+                      "status": "custody_and_stopped_baseline_verified"}
+            importer = types.SimpleNamespace(_file=Mock(), LIMIT=100, BUNDLE_LIMIT=100)
+            with patch.object(adapter, "_bounded_generation", return_value=gen), \
+                 patch.object(adapter, "_load", side_effect=[child, object(), importer]), \
+                 patch.object(adapter, "_bounded_new_dir"), patch.object(adapter, "_protected_dir"), \
+                 patch.object(adapter, "_docker", side_effect=["", "fixture-volume", '[{"CreatedAt":"fixture"}]']), \
+                 patch.object(child, "_write_once"), \
+                 patch.object(child, "_prepare_bounded_scratch",
+                              side_effect=child.RotationRefused("details must not leak")), \
+                 patch.object(child, "_compose") as start:
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter._bounded_execute_locked(HELPERS, report, lambda *_: None,
+                                                    recovery={"generation": "recovery2"})
+                start.assert_not_called()
+            native = json.loads(result.read_text())
+            self.assertTrue(marker.exists())
+            self.assertEqual(native["failure_phase"], "secure_scratch")
+            self.assertEqual(native["failure_class"], "policy_refused")
+            self.assertNotIn("details must not leak", result.read_text())
+            self.assertFalse(native["running_identity_verified"])
+
     def test_recovery_native_failure_preserves_both_reservations(self):
         candidate = {"source_commit":adapter.RECOVERY_SOURCE,"stopped_epoch":EPOCH,
                      "execution_authorized":True,"image_id":adapter.RECOVERY_IMAGE}
