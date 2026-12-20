@@ -1280,6 +1280,7 @@ class SecureScratchTransactionTests(unittest.TestCase):
             ("container-transient", "volume_in_use"), ("mount-transient", "data_mount_topology"),
             ("stopped-drift", "recheck_stopped_epoch"), ("moby-ctime", None),
             ("moby-timestamp-forged", "volume_created_at"), ("moby-drift-after-rebind", "volume_created_at"),
+            ("fixed-continuation", None),
         ):
             with self.subTest(case=case):
                 run(case, expected_guard=expected)
