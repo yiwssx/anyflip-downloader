@@ -5,7 +5,16 @@ name: Release candidate (signed provenance, no public release)
 on:
   push:
     branches: [main]
-    paths: ['frontend/src/app.css']
+    paths:
+      - 'frontend/src/**'
+      - 'web/app.js'
+      - 'web/favicon.svg'
+      - 'web/index.html'
+      - 'web/logo.svg'
+      - 'web/readability.css'
+      - 'web/style.css'
+      - 'web/tokens.css'
+      - 'web/workspace.js'
   workflow_dispatch:
     inputs:
       version:
@@ -31,7 +40,8 @@ jobs:
       github.actor == 'yiwssx' && github.triggering_actor == 'yiwssx' &&
       github.run_attempt == '1' && github.event.forced == false &&
       github.event.deleted == false && vars.RCAT_ANYFLIP_PILOT_ENABLED == 'true' &&
-      (github.event.before == vars.RCAT_ANYFLIP_PILOT_BASE || startsWith(vars.RCAT_ANYFLIP_PILOT_BASE, 'reviewed-main:'))))
+      (github.event.before == vars.RCAT_ANYFLIP_PILOT_BASE || startsWith(vars.RCAT_ANYFLIP_PILOT_BASE, 'reviewed-main:') ||
+      startsWith(vars.RCAT_ANYFLIP_PILOT_BASE, 'reviewed-product:'))))
     permissions:
       contents: read
       id-token: write

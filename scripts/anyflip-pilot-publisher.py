@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded AnyFlip publisher with separate exact and reviewed-main modes."""
+"""Bounded AnyFlip publisher with separate exact, pilot and product modes."""
 import hashlib
 import json
 import os
@@ -69,6 +69,40 @@ REVIEWED_PR = 153
 CI_ID = 393061502
 CI_JOBS = {"build", "Docker Compose smoke test"}
 OID = re.compile(r"[0-9a-f]{40}")
+PRODUCT_WEB = frozenset(b"""web/app.js web/favicon.svg web/index.html web/logo.svg
+web/readability.css web/style.css web/tokens.css web/workspace.js""".split())
+PRODUCT_SEGMENT = re.compile(rb"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
+PROTECTED_PREFIXES = (b"admin", b"auth", b"config", b"credential", b"deploy", b"google",
+                      b"policy", b"rbac", b"secret", b"security")
+RAW_EDGE = re.compile(rb":([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([AMD])")
+
+
+def product_delta(rows):
+    """Require a real UI delta; Go tests run inside the attestation job, so Go is excluded."""
+    need(len(rows) >= 3 and len(rows) % 2 == 1 and rows[-1] == b"")
+    seen = set()
+    for header, path in zip(rows[:-1:2], rows[1:-1:2]):
+        edge = RAW_EDGE.fullmatch(header)
+        need(edge is not None and path not in seen)
+        seen.add(path)
+        old_mode, new_mode, old_oid, new_oid, status = edge.groups()
+        zero, regular, absent = b"0"*40, b"100644", b"000000"
+        need(old_oid != new_oid and (
+            status == b"M" and (old_mode, new_mode) == (regular, regular)
+            and zero not in (old_oid, new_oid)
+            or status == b"A" and (old_mode, new_mode) == (absent, regular)
+            and old_oid == zero and new_oid != zero
+            or status == b"D" and (old_mode, new_mode) == (regular, absent)
+            and old_oid != zero and new_oid == zero
+        ))
+        if path in PRODUCT_WEB:
+            need(status == b"M")
+        else:
+            need(path.startswith(b"frontend/src/") and path.endswith((b".svelte", b".ts", b".css")))
+            parts = path[len(b"frontend/src/"):].split(b"/")
+            need(all(PRODUCT_SEGMENT.fullmatch(part) and not part.lower().startswith(PROTECTED_PREFIXES)
+                     for part in parts))
+
 
 
 def api_get(path):
@@ -90,7 +124,7 @@ def api_get(path):
     return json.loads(data)
 
 
-def reviewed_main(anchor, base, source, start, now, git, api):
+def reviewed_main(anchor, base, source, start, now, git, api, *, product=False):
     """Explicit opt-in only. Check every edge since the approved main anchor."""
     need(all(OID.fullmatch(v) and v != "0"*40 for v in (anchor, base, source)))
     history = git("rev-list", "--reverse", "--parents", anchor+".."+source).splitlines()
@@ -102,10 +136,13 @@ def reviewed_main(anchor, base, source, start, now, git, api):
         need(OID.fullmatch(child) and child != previous)
         rows = git("diff-tree", "--no-commit-id", "--raw", "-r", "-z",
                    "--no-renames", "--no-abbrev", previous, child, "--").split(b"\0")
-        need(len(rows) == 3 and rows[1:] == [PATH, b""])
-        pair = re.fullmatch(rb":100644 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) M", rows[0])
-        need(pair is not None and pair[1] != pair[2])
-        delta(*(git("cat-file", "blob", oid.decode()) for oid in pair.groups()))
+        if product:
+            product_delta(rows)
+        else:
+            need(len(rows) == 3 and rows[1:] == [PATH, b""])
+            pair = re.fullmatch(rb":100644 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) M", rows[0])
+            need(pair is not None and pair[1] != pair[2])
+            delta(*(git("cat-file", "blob", oid.decode()) for oid in pair.groups()))
         matches = api("/commits/"+child+"/pulls?per_page=100")
         need(type(matches) is list and len(matches) == 1)
         number = matches[0]["number"]
@@ -172,7 +209,8 @@ def required_push_ci(source, api):
 
 def validate(env, event, git, now, api=None):
     base, source = env.get("PILOT_BASE",""), env.get("GITHUB_SHA","")
-    recurring = base.startswith("reviewed-main:")
+    product = base.startswith("reviewed-product:")
+    recurring = product or base.startswith("reviewed-main:")
     if recurring:
         anchor, base = base.split(":", 1)[1], event["before"]
     start, end = utc(env.get("PILOT_ISSUED_AT")), utc(env.get("PILOT_EXPIRES_AT"))
@@ -189,16 +227,16 @@ def validate(env, event, git, now, api=None):
     need(git("rev-parse","HEAD").strip()==source.encode()
          and git("rev-list","--parents","-n","1",source).split()==[source.encode(),base.encode()]
          and git("status","--porcelain")==b"")
+    if recurring:
+        need(not any(env.get(k) for k in ('PILOT_REVIEWED_SOURCE', 'PILOT_REVIEWED_PR_HEAD', 'PILOT_REVIEWED_PR_TREE')))
+        depth = reviewed_main(anchor, base, source, start, now, git, api, product=product)
+        rc = int(version.rsplit(".", 1)[1]) + depth - 1
+        need(rc <= 999999999)
+        return "v0.2.0-rc." + str(rc)
     raw=git("diff-tree","--no-commit-id","--raw","-r","-z","--no-renames","--no-abbrev",base,source,"--").split(b"\0")
     need(len(raw)==3 and raw[1]==PATH and raw[2]==b"")
     pair=re.fullmatch(rb":100644 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) M",raw[0])
     need(pair is not None and pair[1]!=pair[2])
-    if recurring:
-        need(not any(env.get(k) for k in ('PILOT_REVIEWED_SOURCE', 'PILOT_REVIEWED_PR_HEAD', 'PILOT_REVIEWED_PR_TREE')))
-        depth = reviewed_main(anchor, base, source, start, now, git, api)
-        rc = int(version.rsplit(".", 1)[1]) + depth - 1
-        need(rc <= 999999999)
-        return "v0.2.0-rc." + str(rc)
     reviewed = env.get("PILOT_REVIEWED_SOURCE","")
     if any(env.get(k, "") for k in ("PILOT_REVIEWED_PR_HEAD", "PILOT_REVIEWED_PR_TREE")):
         reviewed_merge(env, source, start, now, git, api)
