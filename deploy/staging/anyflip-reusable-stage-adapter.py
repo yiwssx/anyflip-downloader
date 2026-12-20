@@ -2131,6 +2131,37 @@ def bounded_terminal_facts():
                 "execution_authorized": False, "deployment_executed": False}
 
 
+def _diagnostic_scratch_identity(fixed, request, volume):
+    """Read-only cleanup proof; a missing/transient observation never permits rm."""
+    path = _scratch_volume_path(fixed, request, volume=volume)
+    with _scratch_guard("parent_mount_topology"):
+        _no_mount_below(path.parent)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    def identity(st):
+        return (st.st_dev, st.st_ino)
+    with _scratch_guard("open_parent"):
+        parent = os.open(path.parent, flags)
+    try:
+        with _scratch_guard("open_data"):
+            data = os.open(path.name, flags, dir_fd=parent)
+        try:
+            pair = (identity(os.fstat(parent)), identity(os.fstat(data)))
+            with _scratch_guard("not_empty"):
+                _scratch_require(not os.listdir(data), "not_empty")
+            _scratch_require(_scratch_volume_path(fixed, request, volume=volume) == path
+                             and pair == (identity(path.parent.lstat()), identity(path.lstat())),
+                             "unchanged_path")
+            with _scratch_guard("parent_mount_topology"):
+                _no_mount_below(path.parent)
+            with _scratch_guard("not_empty"):
+                _scratch_require(not os.listdir(data), "not_empty")
+            return pair
+        finally:
+            os.close(data)
+    finally:
+        os.close(parent)
+
+
 def bounded_secure_scratch_diagnostic(*, check_authority):
     """One operator-only observation. Never enter the rotation executor."""
     _bounded_require(os.geteuid() == 0 and callable(check_authority))
@@ -2228,7 +2259,7 @@ def bounded_secure_scratch_diagnostic(*, check_authority):
                  "checkpoint_executed": False, "deployment_executed": False,
                  "production_execution_enabled": False, "attributes_historical_failure": False}
         phase = "diagnostic_recheck"
-        owned = None
+        owned = scratch_identity = request = None
         try:
             recheck()
             phase = "diagnostic_create"
@@ -2240,9 +2271,10 @@ def bounded_secure_scratch_diagnostic(*, check_authority):
                 volume]) == volume)
             owned = inspect_own()
             phase = "secure_scratch"
-            _secure_new_scratch(fixed, {"scratch_created_at": owned["CreatedAt"],
-                "rotation_inputs_sha256": labels["rcat.stage.rotation_inputs_sha256"]},
-                volume=volume, recheck=recheck)
+            request = {"scratch_created_at": owned["CreatedAt"],
+                       "rotation_inputs_sha256": labels["rcat.stage.rotation_inputs_sha256"]}
+            scratch_identity = _diagnostic_scratch_identity(fixed, request, volume)
+            _secure_new_scratch(fixed, request, volume=volume, recheck=recheck)
             facts["status"] = "PASS"
         except Exception as exc:
             guard = getattr(exc, "_scratch_guard_id", None)
@@ -2250,8 +2282,9 @@ def bounded_secure_scratch_diagnostic(*, check_authority):
         finally:
             if owned is not None:
                 try:
-                    _bounded_require(inspect_own() == owned and not _docker(fixed,
-                        ["ps", "-aq", "--no-trunc", "--filter", "volume=" + volume]))
+                    _bounded_require(scratch_identity is not None and inspect_own() == owned
+                                     and _diagnostic_scratch_identity(fixed, request, volume) == scratch_identity
+                                     and not _docker(fixed, ["ps", "-aq", "--no-trunc", "--filter", "volume=" + volume]))
                     _bounded_require(_docker(fixed, ["volume", "rm", volume]) == volume and volume_absent())
                     facts["cleanup"] = "REMOVED"
                 except Exception:
