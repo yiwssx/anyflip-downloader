@@ -40,10 +40,18 @@ def run(case, *, expected_guard=None):
             @classmethod
             def now(cls,tz=None):
                 return (end if state["vol"] and case=="expire-after-create" else before).astimezone(tz)
+        c0 = 1766124301
+        c1 = c0 + 1
+        ctime_cases = {"moby-ctime", "moby-timestamp-forged", "moby-drift-after-rebind"}
+        def stamp(epoch):
+            return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds")
         def protected_stat(s, target):
             p = Path(target)
             if p == d or d in p.parents or p in d.parents and p != Path("/proc"):
                 return types.SimpleNamespace(**{k: (0 if k in ("st_uid","st_gid") else
+                    (c0 if stat.S_IMODE(s.st_mode) == 0o701 else c1) * 10**9
+                        if k=="st_ctime_ns" and state["vol"] is not None and case in ctime_cases
+                        and p == d/"volumes"/state["vol"] else
                     s.st_mode & ~0o022 if k=="st_mode" and p in d.parents else getattr(s,k))
                     for k in dir(s) if k.startswith("st_")})
             return s
@@ -59,14 +67,20 @@ def run(case, *, expected_guard=None):
                 vd.mkdir(mode=0o755 if case=="parent-mode" else 0o700 if case=="stable-observed-mode" else 0o701)
                 (vd/"_data").mkdir(mode=0o755)
                 state["vol"] = name
-                state["created"] = "2026-12-19T06:05:01Z"
+                state["created"] = stamp(c0) if case in ctime_cases else "2026-12-19T06:05:01Z"
+                state["postchmod_inspects"] = 0
                 return name
             if args[:2] == ["volume","inspect"] and args[-1] == state["vol"]:
                 name = state["vol"]
                 state["inspect"] += 1
                 bad_label = case == "label-drift" or (case == "label-transient" and state["active"] and state["inspect"] == 2)
+                created = state["created"]
+                if case in ctime_cases and stat.S_IMODE(oldl(d/"volumes"/name).st_mode) == 0o700:
+                    state["postchmod_inspects"] += 1
+                    created = stamp(c1 + int(case == "moby-timestamp-forged" or
+                                  (case == "moby-drift-after-rebind" and state["postchmod_inspects"] > 1)))
                 return json.dumps([{"Name":name,"Driver":"local","Options":{},"Scope":"local",
-                  "CreatedAt":state["created"], "Mountpoint":str(d/"volumes"/name/"_data"),
+                  "CreatedAt":created, "Mountpoint":str(d/"volumes"/name/"_data"),
                   "Labels":{"rcat.stage.scratch":outer.SCRATCH_LABEL,
                   "rcat.stage.rotation_inputs_sha256":hash1 if bad_label else outer._digest(pair)}}])
             if args == ["info","--format","{{.DockerRootDir}}"]: return str(d)
@@ -91,7 +105,12 @@ def run(case, *, expected_guard=None):
         def produce(private, helpers, *, expected_stopped_epoch):
             assert expected_stopped_epoch == candidate["stopped_epoch"]
             assert oldl(d/"volumes"/state["vol"]).st_mode & 0o777 == 0o700
-            assert outer._read(private.SLOT/"checkpoint-intent.json")["scratch_volume"] == state["vol"]
+            intent = outer._read(private.SLOT/"checkpoint-intent.json")
+            assert intent["scratch_volume"] == state["vol"]
+            if case == "moby-ctime":
+                assert intent["scratch_created_at"] == stamp(c1)
+            if case == "stable-observed-mode":
+                assert intent["scratch_created_at"] == state["created"]
             checked_effect("checkpoint", [])
             return receipt
 
