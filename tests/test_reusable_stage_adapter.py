@@ -1352,6 +1352,7 @@ class SecureScratchDiagnosticTests(unittest.TestCase):
                         calls.append(i)
 
                 stack.enter_context(patch.object(adapter, "LOCK_DIR", base))
+                stack.enter_context(patch.object(adapter.os, "geteuid", return_value=0))
                 mock("_rotation_lock", side_effect=lambda: ExitStack())
                 mock("_helpers", return_value=HELPERS)
                 mock("_terminal_facts_locked", return_value=(candidate, {"rotation_inputs": pair}, stopped, {}, "", 0, {}, None))
