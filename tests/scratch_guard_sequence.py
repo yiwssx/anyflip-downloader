@@ -200,7 +200,8 @@ def run(case, *, expected_guard=None):
         outer._write_once(grant_path,{"kind":outer.TERMINAL_RECOVERY_KIND,"authority":verified,"grant":body})
         old_records = None
         if continuation:
-            prior_binding = outer._terminal_grant(grant_path.read_bytes(),candidate,evidence,machine,prior,expiry,None)
+            with patch.object(Path,"lstat",lambda x:protected_stat(oldl(x),x)), patch.object(os,"fstat",fstat):
+                prior_binding = outer._terminal_grant(grant_path.read_bytes(),candidate,evidence,machine,prior,expiry,None)
             r3 = outer._recovery_suffix(True, outer.TERMINAL_RECOVERY)
             name = outer.BOUNDED_PREFIX+"-"+candidate["source_commit"]
             original = {"slot":str(outer.SLOT.parent/name),"recovery":str(outer.RECOVERY.parent/name),
