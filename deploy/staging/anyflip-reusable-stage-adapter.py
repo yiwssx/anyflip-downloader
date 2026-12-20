@@ -594,14 +594,18 @@ def _scratch_require(ok, code, *, reason="bounded AnyFlip policy or custody diff
             raise RotationRefused(reason)
 
 
-def _scratch_volume_path(fixed, request, *, volume=None):
-    """Verify Docker identity, containment and non-use before private-mode checks."""
-    volume = SCRATCH_VOLUME if volume is None else volume
+def _scratch_volume_inspect(fixed, volume):
     with _scratch_guard("inspect"):
         rows = json.loads(_docker(fixed, ["volume", "inspect", volume]))
-    _scratch_require(isinstance(rows, list) and len(rows) == 1, "inspect_shape",
+    _scratch_require(type(rows) is list and len(rows) == 1 and type(rows[0]) is dict, "inspect_shape",
                      reason="separately provisioned scratch volume unavailable")
-    meta = rows[0]
+    return rows[0]
+
+
+def _scratch_volume_path(fixed, request, *, volume=None, metadata_seen=None):
+    """Verify Docker identity, containment and non-use before private-mode checks."""
+    volume = SCRATCH_VOLUME if volume is None else volume
+    meta = _scratch_volume_inspect(fixed, volume)
     with _scratch_guard("docker_root"):
         path = Path(_docker(fixed, ["info", "--format", "{{.DockerRootDir}}"])) / "volumes" / volume / "_data"
     with _scratch_guard("ancestry"):
@@ -623,6 +627,8 @@ def _scratch_volume_path(fixed, request, *, volume=None):
                          "volume_in_use", reason=reason)
     with _scratch_guard("data_mount_topology"):
         _no_mount_below(path)
+    if metadata_seen is not None:
+        metadata_seen.append(meta)
     return path
 
 
@@ -648,6 +654,34 @@ def _prepare_bounded_scratch(fixed, request, source, recheck, *, recovery=False,
                      and request["scratch_volume"] == SCRATCH_VOLUME
                      and SCRATCH_VOLUME != fixed.VOLUME, "generation")
     return _secure_new_scratch(fixed, request, volume=None, recheck=recheck)
+
+
+def _bind_scratch_mode_transition(request, before, after, p0, p1, d0, d1):
+    """Prove Moby local CreatedAt drift only from our descriptor-bound chmod."""
+    def stable(st):
+        return (st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_nlink,
+                st.st_size, st.st_mtime_ns)
+    _scratch_require(stat.S_IMODE(p0.st_mode) == 0o701 and stat.S_IMODE(p1.st_mode) == 0o700
+                     and stable(p0) == stable(p1) and p1.st_ctime_ns >= p0.st_ctime_ns
+                     and (stable(d0), d0.st_mode, d0.st_ctime_ns) ==
+                         (stable(d1), d1.st_mode, d1.st_ctime_ns), "private_mode_transition")
+    old, new = before.get("CreatedAt"), after.get("CreatedAt")
+    _scratch_require(type(old) is str and type(new) is str
+                     and old == request["scratch_created_at"], "volume_created_at")
+    _scratch_require({**before, "CreatedAt": new} == after, "unchanged_path")
+    if new == old:
+        return
+    stamp = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})\Z")
+    m0, m1 = stamp.fullmatch(old), stamp.fullmatch(new)
+    _scratch_require(m0 is not None and m1 is not None and m0[1] == m1[1], "volume_created_at")
+    with _scratch_guard("volume_created_at"):
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        def seconds(raw):
+            delta = datetime.fromisoformat(raw) - epoch
+            return delta.days * 86400 + delta.seconds
+        _scratch_require(seconds(old) == p0.st_ctime_ns // 1_000_000_000
+                         and seconds(new) == p1.st_ctime_ns // 1_000_000_000, "volume_created_at")
+    request["scratch_created_at"] = new
 
 
 def _secure_new_scratch(fixed, request, *, volume, recheck):
@@ -699,8 +733,19 @@ def _secure_new_scratch(fixed, request, *, volume, recheck):
             parent = fresh(parent_fd, data_fd)
             with _scratch_guard("private_mode_transition"):
                 if stat.S_IMODE(parent.st_mode) == 0o701:
+                    selected = SCRATCH_VOLUME if volume is None else volume
+                    before = []
+                    _scratch_require(_scratch_volume_path(fixed, request, volume=selected,
+                                     metadata_seen=before) == path, "unchanged_path")
+                    p0 = fresh(parent_fd, data_fd)
+                    d0 = os.fstat(data_fd)
+                    _scratch_require(stat.S_IMODE(p0.st_mode) == 0o701, "private_mode_transition")
                     os.fchmod(parent_fd, 0o700)
                     os.fsync(parent_fd)
+                    p1 = fresh(parent_fd, data_fd)
+                    d1 = os.fstat(data_fd)
+                    after = _scratch_volume_inspect(fixed, selected)
+                    _bind_scratch_mode_transition(request, before[0], after, p0, p1, d0, d1)
                 _scratch_require(stat.S_IMODE(fresh(parent_fd, data_fd).st_mode) == 0o700,
                                  "private_mode_transition")
             _scratch_require(private_read() == path, "unchanged_path")
@@ -1096,12 +1141,20 @@ FORWARD_RECOVERY_CONTRACT = True
 FORWARD_REISSUE_CONTRACT = True
 TERMINAL_RECOVERY_CONTRACT = True
 TERMINAL_RECOVERY = "recovery3"
+RC119_CONTINUATION_CONTRACT = True
+RC119_CONTINUATION = "rc119-continuation"
+RC119_CONTINUATION_KIND = "rcat.anyflip.stage.rc119-continuation.v1"
+RC119_DIAGNOSTIC_ATTEMPT = "sha256:b2806c4036091e37a3bb44872d0b7f1fed637f8cf5bad007a3316439712ca2ef"
+RC119_R3_GRANT = "sha256:36d8eb69d1208c6206281da5fdb2e96df5a7442fd6a8d23a79411338637eadca"
 TERMINAL_RECOVERY_KIND = "rcat.anyflip.stage.bounded-terminal-recovery.v1"
 FORWARD_REISSUE_KIND = "rcat.anyflip.stage.recovery2-reissue.v1"
 FORWARD_RECOVERY_KIND = "rcat.anyflip.stage.bounded-precheckpoint-forward-recovery.v1"
 
 
 def _recovery_suffix(recovery, forward=False):
+    if forward == RC119_CONTINUATION:
+        _bounded_require(recovery is True)
+        return "-rc119-continuation"
     if forward == TERMINAL_RECOVERY:
         _bounded_require(recovery is True)
         return "-recovery3"
@@ -1130,7 +1183,7 @@ def _accepted_baseline():
         prefix = "anyflip-bounded-" + entry["source_commit"]
         accepted = BOUNDED_POLICY.with_name(prefix + ".accepted.json")
         settled_recoveries = ([(choice, bounded_recovery_paths(forward=choice)[3])
-                               for choice in (False, True, TERMINAL_RECOVERY)
+                               for choice in (False, True, TERMINAL_RECOVERY, RC119_CONTINUATION)
                                if os.path.lexists(bounded_recovery_paths(forward=choice)[3])]
                               if entry == ANCHOR else [])
         recovery = bool(settled_recoveries)
@@ -1570,7 +1623,7 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
     signed = report["signed_pair"]
     pair = signed["rotation_inputs"]
     generation = (recovery or {}).get("generation")
-    forward = TERMINAL_RECOVERY if generation == TERMINAL_RECOVERY else generation == "recovery2"
+    forward = generation if generation in (TERMINAL_RECOVERY, RC119_CONTINUATION) else generation == "recovery2"
     gen = (_bounded_generation(fixed, candidate, signed, recovery=True, forward=forward) if forward else
            _bounded_generation(fixed, candidate, signed, recovery=True) if recovery else
            _bounded_generation(fixed, candidate, signed))
@@ -1704,7 +1757,7 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
                        "local_io" if isinstance(exc, OSError) else
                        "command_failed" if isinstance(exc, subprocess.SubprocessError) else "unexpected")
             facts.update(failure_phase=phase, failure_class=failure)
-            if forward == TERMINAL_RECOVERY and phase == "secure_scratch":
+            if forward in (TERMINAL_RECOVERY, RC119_CONTINUATION) and phase == "secure_scratch":
                 guard = getattr(exc, "_scratch_guard_id", None)
                 if type(guard) is str and guard in _SCRATCH_GUARDS:
                     facts["failure_guard"] = guard
@@ -1727,7 +1780,7 @@ def bounded_recovery_paths(*, forward=False):
 
 
 def _recovery_accepted():
-    return any(os.path.lexists(bounded_recovery_paths(forward=forward)[3]) for forward in (False, True, TERMINAL_RECOVERY))
+    return any(os.path.lexists(bounded_recovery_paths(forward=forward)[3]) for forward in (False, True, TERMINAL_RECOVERY, RC119_CONTINUATION))
 
 
 def _failed_recovery_evidence():
@@ -1880,7 +1933,12 @@ def _recovery_history(reservation, result, *, forward=False):
         _, prior = _forward_history(candidate, old, evidence, machine)
         evidence = {**evidence, **prior}
     grant = _bounded_raw(bounded_recovery_paths(forward=forward)[0])
-    if forward == TERMINAL_RECOVERY:
+    if forward == RC119_CONTINUATION:
+        r2, prior_evidence, r2_expiry = _terminal_history(candidate, old, evidence, machine)
+        prior = {**evidence, **prior_evidence}
+        _, extra, prior_end, prior_binding = _continuation_history(candidate, old, prior, machine, r2, r2_expiry)
+        binding = _continuation_grant(grant, candidate, {**prior, **extra}, machine, prior_end, prior_binding, None)
+    elif forward == TERMINAL_RECOVERY:
         previous, prior_evidence, previous_expiry = _terminal_history(candidate, old, evidence, machine)
         binding = _terminal_grant(grant, candidate, {**evidence, **prior_evidence}, machine,
                                   previous, previous_expiry, None)
@@ -2002,6 +2060,73 @@ def _terminal_grant(raw, candidate, evidence, machine, previous, previous_expiry
             "terminal_authority": selected}
 
 
+def _continuation_history(candidate, original, evidence, machine, r2, r2_expiry):
+    """Authenticate the one exact failed R3 and its already-spent diagnostic."""
+    grant, marker, result, accepted = bounded_recovery_paths(forward=TERMINAL_RECOVERY)
+    _bounded_require(not os.path.lexists(accepted))
+    raw, mr, rr = map(_bounded_raw, (grant, marker, result))
+    _bounded_require(_bounded_hash(raw) == RC119_R3_GRANT)
+    prior = _terminal_grant(raw, candidate, evidence, machine, r2, r2_expiry, None)
+    m, r = _bounded_json(mr), _bounded_json(rr)
+    suffix = _recovery_suffix(True, TERMINAL_RECOVERY)
+    generation = {**original, "slot": original["slot"] + suffix,
+                  "recovery": original["recovery"] + suffix,
+                  "scratch_volume": original["scratch_volume"] + suffix, "reservation": str(marker)}
+    _bounded_require(candidate["source_commit"] == RECOVERY_SOURCE and candidate["image_id"] == RECOVERY_IMAGE
+                     and m == {"kind": "rcat.anyflip.stage.bounded-native-attempt.v1",
+                               "candidate": candidate, "rotation_inputs_sha256": generation["rotation_inputs_sha256"],
+                               "generation": generation, "prior_idle_verified": False,
+                               "prior_in_memory_work": "unknown", "recovery": prior}
+                     and r == {"kind": "rcat.anyflip.stage.bounded-native-result.v1",
+                               "reservation_sha256": _digest(m), "source_commit": RECOVERY_SOURCE,
+                               "image_id": RECOVERY_IMAGE, "prior_idle_verified": False,
+                               "prior_in_memory_work": "unknown", "independent_runtime_verification": False,
+                               "production_execution_enabled": False, "recovery": prior,
+                               "status": "failed_operator_recovery_required", "running_identity_verified": False,
+                               "health_verified": False, "failure_phase": "secure_scratch",
+                               "failure_class": "policy_refused"})
+    # Anchor-based names are fixed even after independent rc.119 acceptance.
+    prefix = "anyflip-bounded-" + ANCHOR["source_commit"] + "-secure-scratch-diagnostic"
+    da, dr = (_bounded_raw(LOCK_DIR / (prefix + suffix)) for suffix in (".attempt.json", ".result.json"))
+    a, o = map(_bounded_json, (da, dr))
+    _bounded_require(_digest(a) == RC119_DIAGNOSTIC_ATTEMPT
+                     and a == {"kind": "rcat.anyflip.stage.secure-scratch-diagnostic-attempt.v1",
+                               "source_commit": RECOVERY_SOURCE, "image_id": RECOVERY_IMAGE,
+                               "machine": machine, "standing": prior["terminal_authority"],
+                               "prior_grant": _bounded_hash(raw), "prior_attempt": _bounded_hash(mr),
+                               "prior_result": _bounded_hash(rr),
+                               "prior_history": _digest(evidence),
+                               "rotation_inputs_sha256": generation["rotation_inputs_sha256"],
+                               "scratch": "rcat-anyflip-stage-scratch-diagnostic-" + _bounded_hash(mr)[7:]}
+                     and o == {"kind": "rcat.anyflip.stage.secure-scratch-diagnostic-result.v1",
+                               "diagnostic_attempt_sha256": RC119_DIAGNOSTIC_ATTEMPT, "source_commit": RECOVERY_SOURCE,
+                               "status": "REFUSED", "failure_guard": "volume_created_at", "cleanup": "HOLD_DO_NOT_REPEAT",
+                               "unexecuted_checks": ["deployment_generation", "historical_grant_freshness"],
+                               "checkpoint_executed": False, "deployment_executed": False,
+                               "production_execution_enabled": False, "attributes_historical_failure": False})
+    return generation, {"recovery3_grant_sha256": _bounded_hash(raw),
+                        "recovery3_attempt_sha256": _bounded_hash(mr), "recovery3_result_sha256": _bounded_hash(rr),
+                        "diagnostic_attempt_sha256": _bounded_hash(da), "diagnostic_result_sha256": _bounded_hash(dr)}, (
+                            _bounded_utc(_bounded_json(raw)["grant"]["expires_at"])), prior
+
+
+def _continuation_grant(raw, candidate, evidence, machine, previous_expiry, prior, now, *, authority=None):
+    envelope = _bounded_json(raw)
+    _bounded_require(type(envelope) is dict and set(envelope) == {"kind", "authority", "grant"}
+                     and envelope["kind"] == RC119_CONTINUATION_KIND
+                     and envelope["authority"] == prior["terminal_authority"]
+                     and (now is None or authority == envelope["authority"]))
+    grant = envelope["grant"]
+    _bounded_require(type(grant) is dict and _bounded_utc(grant["issued_at"]) >= previous_expiry
+                     and _bounded_utc(grant["expires_at"]) <= _bounded_utc(envelope["authority"]["standing_expires"]))
+    binding = _recovery_grant(json.dumps(grant, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii"),
+                              candidate, evidence, machine, now, forward=True)
+    _bounded_require((binding["data_sha256"], binding["data_bytes"]) ==
+                     (prior["data_sha256"], prior["data_bytes"]))
+    return {**binding, "generation": RC119_CONTINUATION, "grant_sha256": _bounded_hash(raw),
+            "terminal_authority": envelope["authority"]}
+
+
 def _terminal_facts_locked(helpers):
     candidate, signed, snapshot, evidence, digest, size = _forward_facts_locked(helpers)
     _, original, pair, _, _ = _failed_recovery_evidence()
@@ -2024,7 +2149,8 @@ def _terminal_facts_locked(helpers):
 
 def verify_forward_checkpoint(helpers, reservation, result):
     """Independently re-read the retained checkpoint, never the running data volume."""
-    forward = TERMINAL_RECOVERY if reservation.get("recovery", {}).get("generation") == TERMINAL_RECOVERY else True
+    generation_name = reservation.get("recovery", {}).get("generation")
+    forward = generation_name if generation_name in (TERMINAL_RECOVERY, RC119_CONTINUATION) else True
     _recovery_history(reservation, result, forward=forward)
     candidate, original, pair, _, _ = _failed_recovery_evidence()
     binding = reservation["recovery"]
@@ -2275,6 +2401,7 @@ def bounded_secure_scratch_diagnostic(*, check_authority):
                        "rotation_inputs_sha256": labels["rcat.stage.rotation_inputs_sha256"]}
             scratch_identity = _diagnostic_scratch_identity(fixed, request, volume)
             _secure_new_scratch(fixed, request, volume=volume, recheck=recheck)
+            owned = {**owned, "CreatedAt": request["scratch_created_at"]}
             facts["status"] = "PASS"
         except Exception as exc:
             guard = getattr(exc, "_scratch_guard_id", None)
@@ -2296,21 +2423,45 @@ def bounded_secure_scratch_diagnostic(*, check_authority):
 
 
 def bounded_terminal_recover(*, check_authority):
-    """At most one fresh slot and attempt, with a distinct protected Grant."""
-    _bounded_require(callable(check_authority))
+    """At most one fresh terminal slot and attempt with protected authority."""
+    return _bounded_post_reissue(check_authority, TERMINAL_RECOVERY)
+
+
+def bounded_continue_rc119(*, check_authority):
+    """One fixed corrective continuation; only a separately issued grant can invoke it."""
+    return _bounded_post_reissue(check_authority, RC119_CONTINUATION)
+
+
+def _bounded_post_reissue(check_authority, forward):
+    _bounded_require(callable(check_authority) and forward in (TERMINAL_RECOVERY, RC119_CONTINUATION))
     helpers = _helpers()
     fixed = helpers[0]
     with _rotation_lock():
-        grant_path, marker, result, accepted = bounded_recovery_paths(forward=TERMINAL_RECOVERY)
+        grant_path, marker, result, accepted = bounded_recovery_paths(forward=forward)
         _bounded_require(not any(os.path.lexists(p) for p in (marker, result, accepted)))
         raw = _bounded_raw(grant_path)
         authority = check_authority()
         machine = _recovery_machine()
         candidate, signed, snapshot, evidence, digest, size, previous, expiry = _terminal_facts_locked(helpers)
-        binding = _terminal_grant(raw, candidate, evidence, machine, previous, expiry,
-                                  datetime.now(timezone.utc), authority=authority)
+        base_evidence = evidence
+        continuation = forward == RC119_CONTINUATION
+        if continuation:
+            _, original, pair, _, _ = _failed_recovery_evidence()
+            r3, extra, r3_expiry, saved_prior = _continuation_history(candidate, original, evidence, machine, previous, expiry)
+            _verify_precheckpoint_workspace(r3, pair, signed, candidate)
+            evidence = {**evidence, **extra}
+
+        def current_binding():
+            now = datetime.now(timezone.utc)
+            if continuation:
+                return _continuation_grant(raw, candidate, evidence, machine, r3_expiry, saved_prior, now,
+                                           authority=authority)
+            return _terminal_grant(raw, candidate, evidence, machine, previous, expiry, now,
+                                   authority=authority)
+
+        binding = current_binding()
         _bounded_require((binding["data_sha256"], binding["data_bytes"]) == (digest, size))
-        generation = _bounded_generation(fixed, candidate, signed, recovery=True, forward=TERMINAL_RECOVERY)
+        generation = _bounded_generation(fixed, candidate, signed, recovery=True, forward=forward)
         _bounded_require(Path(generation["reservation"]) == marker)
 
         def recheck(reservation=None, *, stopped=True):
@@ -2320,8 +2471,12 @@ def bounded_terminal_recover(*, check_authority):
                 _, prior = _forward_history(candidate, first, history, machine)
             with _scratch_guard("recheck_recovery2"):
                 prior2, more, end = _terminal_history(candidate, first, {**history, **prior}, machine)
-            _scratch_require(fresh == candidate and {**history, **prior, **more} == evidence
+            _scratch_require(fresh == candidate and {**history, **prior, **more} == base_evidence
                              and (prior2, end) == (previous, expiry), "recheck_history")
+            if continuation:
+                with _scratch_guard("recheck_history"):
+                    _scratch_require(_continuation_history(candidate, first, base_evidence, machine, previous, expiry)
+                                     == (r3, extra, r3_expiry, saved_prior), "recheck_history")
             with _scratch_guard("recheck_authority"):
                 _scratch_require(check_authority() == authority, "recheck_authority")
             with _scratch_guard("recheck_baseline"):
@@ -2331,9 +2486,7 @@ def bounded_terminal_recover(*, check_authority):
                 _scratch_require(_bounded_raw(grant_path) == raw and _recovery_machine() == machine,
                                  "recheck_grant_identity")
             with _scratch_guard("recheck_grant"):
-                _scratch_require(_terminal_grant(raw, candidate, evidence, machine, previous, expiry,
-                                                 datetime.now(timezone.utc), authority=authority) == binding,
-                                 "recheck_grant")
+                _scratch_require(current_binding() == binding, "recheck_grant")
             with _scratch_guard("recheck_journal"):
                 _scratch_require((not os.path.lexists(marker) if reservation is None else _read(marker) == reservation)
                                  and not os.path.lexists(result) and not os.path.lexists(accepted), "recheck_journal")
