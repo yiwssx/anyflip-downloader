@@ -1287,7 +1287,7 @@ class SecureScratchTransactionTests(unittest.TestCase):
 
 class SecureScratchDiagnosticTests(unittest.TestCase):
     def test_diagnostic_uses_separate_write_once_paths_and_refuses_drift(self):
-        for fault in (None, "authority", "epoch", "cleanup", "tampered"):
+        for fault in (None, "authority", "epoch", "cleanup", "nonempty", "mounted", "changed", "tampered"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
                 base = Path(temp)
                 grant, r3a, r3r, accepted = (base / f for f in ("grant", "r3-attempt", "r3-result", "accepted"))
@@ -1365,6 +1365,16 @@ class SecureScratchDiagnosticTests(unittest.TestCase):
                 mock("_accepted_baseline", return_value=(adapter.ANCHOR, adapter.ANCHOR_SLOT, adapter.BOUNDED_PREFIX))
                 epoch = mock("_bounded_cold_snapshot", return_value=stopped)
                 mock("_secure_new_scratch", side_effect=observe)
+                cleanup_observations = []
+                def identity(*args):
+                    cleanup_observations.append(args)
+                    if len(cleanup_observations) == 2:
+                        if fault in ("nonempty", "mounted"):
+                            raise adapter.RotationRefused("cleanup state differs")
+                        if fault == "changed":
+                            return ((99, 99), (99, 99))
+                    return ((1, 2), (1, 3))
+                mock("_diagnostic_scratch_identity", side_effect=identity)
                 mock("_docker", side_effect=docker)
                 executor = mock("_bounded_execute_locked", side_effect=AssertionError("must not execute"))
                 check = Mock(return_value=scope)
@@ -1375,10 +1385,13 @@ class SecureScratchDiagnosticTests(unittest.TestCase):
                     continue
                 result = adapter.bounded_secure_scratch_diagnostic(check_authority=check)
                 expected = {"authority": "recheck_authority", "epoch": "recheck_stopped_epoch",
-                            "cleanup": "diagnostic_cleanup"}.get(fault)
+                            "cleanup": "diagnostic_cleanup", "nonempty": "diagnostic_cleanup",
+                            "mounted": "diagnostic_cleanup", "changed": "diagnostic_cleanup"}.get(fault)
                 self.assertEqual(result["status"], "REFUSED" if expected else "PASS")
                 self.assertEqual(result["failure_guard"], expected)
-                self.assertEqual(result["cleanup"], "HOLD_DO_NOT_REPEAT" if fault == "cleanup" else "REMOVED")
+                self.assertEqual(result["cleanup"], "HOLD_DO_NOT_REPEAT" if expected == "diagnostic_cleanup" else "REMOVED")
+                if expected == "diagnostic_cleanup":
+                    self.assertNotIn(("volume", "rm"), events)
                 self.assertEqual(result["unexecuted_checks"], ["deployment_generation", "historical_grant_freshness"])
                 self.assertFalse(result["deployment_executed"] or result["checkpoint_executed"])
                 self.assertEqual({p: p.read_bytes() for p in retained}, retained)
@@ -1390,6 +1403,39 @@ class SecureScratchDiagnosticTests(unittest.TestCase):
                 with self.assertRaises(adapter.RotationRefused):
                     adapter.bounded_secure_scratch_diagnostic(check_authority=check)
                 self.assertEqual(events, before)
+
+
+    def test_readonly_cleanup_observation_refuses_nonempty_mount_and_replaced_inode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)/"volume"
+            data = parent/"_data"
+            data.mkdir(parents=True)
+            with patch.object(adapter, "_scratch_volume_path", return_value=data) as scan:
+                with patch.object(adapter, "_no_mount_below"):
+                    self.assertEqual(len(adapter._diagnostic_scratch_identity(FIXED, {}, "fixture")), 2)
+                    (data/"unknown").touch()
+                    with self.assertRaises(adapter.RotationRefused) as exc:
+                        adapter._diagnostic_scratch_identity(FIXED, {}, "fixture")
+                    self.assertEqual(exc.exception._scratch_guard_id, "not_empty")
+                    (data/"unknown").unlink()
+                with patch.object(adapter, "_no_mount_below", side_effect=adapter.RotationRefused("mount")):
+                    with self.assertRaises(adapter.RotationRefused) as exc:
+                        adapter._diagnostic_scratch_identity(FIXED, {}, "fixture")
+                    self.assertEqual(exc.exception._scratch_guard_id, "parent_mount_topology")
+                def replace_on_read(fixed, request, *, volume):
+                    data.rename(parent/"held_old")
+                    data.mkdir()
+                    return data
+                with patch.object(adapter, "_no_mount_below"):
+                    n = 0
+                    def scan_again(*a, **kw):
+                        nonlocal n
+                        n += 1
+                        return data if n == 1 else replace_on_read(*a, **kw)
+                    scan.side_effect = scan_again
+                    with self.assertRaises(adapter.RotationRefused) as exc:
+                        adapter._diagnostic_scratch_identity(FIXED, {}, "fixture")
+                    self.assertEqual(exc.exception._scratch_guard_id, "unchanged_path")
 
 if __name__ == "__main__":
     unittest.main()
