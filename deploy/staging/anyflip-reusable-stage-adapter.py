@@ -626,8 +626,9 @@ def _scratch_volume_path(fixed, request, *, volume=None):
     return path
 
 
-def _scratch_volume(fixed, request):
-    path = _scratch_volume_path(fixed, request)
+def _scratch_volume(fixed, request, *, volume=None):
+    path = (_scratch_volume_path(fixed, request) if volume is None else
+            _scratch_volume_path(fixed, request, volume=volume))
     with _scratch_guard("strict_private_mode"):
         _protected_dir(path.parent, private=True)
     return path
@@ -646,8 +647,21 @@ def _prepare_bounded_scratch(fixed, request, source, recheck, *, recovery=False,
                      and SCRATCH_VOLUME == "rcat-anyflip-stage-bounded-" + source + _recovery_suffix(recovery, forward)
                      and request["scratch_volume"] == SCRATCH_VOLUME
                      and SCRATCH_VOLUME != fixed.VOLUME, "generation")
+    return _secure_new_scratch(fixed, request, volume=None, recheck=recheck)
+
+
+def _secure_new_scratch(fixed, request, *, volume, recheck):
+    """Shared ordered scratch gates; callers separately bind volume and authority."""
+    def path_read():
+        return (_scratch_volume_path(fixed, request) if volume is None else
+                _scratch_volume_path(fixed, request, volume=volume))
+
+    def private_read():
+        return (_scratch_volume(fixed, request) if volume is None else
+                _scratch_volume(fixed, request, volume=volume))
+
     recheck()
-    path = _scratch_volume_path(fixed, request)
+    path = path_read()
     with _scratch_guard("parent_mount_topology"):
         _no_mount_below(path.parent)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -679,7 +693,7 @@ def _prepare_bounded_scratch(fixed, request, source, recheck, *, recovery=False,
         try:
             fresh(parent_fd, data_fd)
             recheck()
-            _scratch_require(_scratch_volume_path(fixed, request) == path, "unchanged_path")
+            _scratch_require(path_read() == path, "unchanged_path")
             with _scratch_guard("parent_mount_topology"):
                 _no_mount_below(path.parent)
             parent = fresh(parent_fd, data_fd)
@@ -689,7 +703,7 @@ def _prepare_bounded_scratch(fixed, request, source, recheck, *, recovery=False,
                     os.fsync(parent_fd)
                 _scratch_require(stat.S_IMODE(fresh(parent_fd, data_fd).st_mode) == 0o700,
                                  "private_mode_transition")
-            _scratch_require(_scratch_volume(fixed, request) == path, "unchanged_path")
+            _scratch_require(private_read() == path, "unchanged_path")
             recheck()
         finally:
             os.close(data_fd)
@@ -2115,6 +2129,137 @@ def bounded_terminal_facts():
                 "machine_id": _recovery_machine(), "stopped_epoch": candidate["stopped_epoch"],
                 **evidence, "data_sha256": digest, "data_bytes": size,
                 "execution_authorized": False, "deployment_executed": False}
+
+
+def bounded_secure_scratch_diagnostic(*, check_authority):
+    """One operator-only observation. Never enter the rotation executor."""
+    _bounded_require(os.geteuid() == 0 and callable(check_authority))
+    helpers = _helpers()
+    fixed = helpers[0]
+    with _rotation_lock():
+        marker = LOCK_DIR / (BOUNDED_PREFIX + "-secure-scratch-diagnostic.attempt.json")
+        result = LOCK_DIR / (BOUNDED_PREFIX + "-secure-scratch-diagnostic.result.json")
+        _bounded_require(not any(os.path.lexists(p) for p in (marker, result)))
+        grant, old_attempt, old_result, accepted = bounded_recovery_paths(forward=TERMINAL_RECOVERY)
+        _bounded_require(not os.path.lexists(accepted))
+        retained_paths = (grant, old_attempt, old_result)
+        retained = tuple(map(_bounded_raw, retained_paths))
+        _bounded_require(_bounded_hash(retained[0]) ==
+                         "sha256:36d8eb69d1208c6206281da5fdb2e96df5a7442fd6a8d23a79411338637eadca")
+        old, failed = map(_bounded_json, retained[1:])
+        authority = check_authority()
+        candidate, signed, snapshot, history, _, _, _, _ = _terminal_facts_locked(helpers)
+        machine = _recovery_machine()
+        binding = old["recovery"]
+        _, original, pair, _, _ = _failed_recovery_evidence()
+        suffix = _recovery_suffix(True, TERMINAL_RECOVERY)
+        expected_generation = {**original, "slot": original["slot"] + suffix,
+                               "recovery": original["recovery"] + suffix,
+                               "scratch_volume": original["scratch_volume"] + suffix,
+                               "reservation": str(old_attempt)}
+        _bounded_require(old["generation"] == expected_generation
+                         and old["rotation_inputs_sha256"] == _digest(pair)
+                         and signed["rotation_inputs"] == pair
+                         and candidate["source_commit"] == RECOVERY_SOURCE
+                         and candidate["image_id"] == RECOVERY_IMAGE
+                         and authority is not None and binding["terminal_authority"] == authority
+                         and failed["source_commit"] == RECOVERY_SOURCE
+                         and failed["image_id"] == RECOVERY_IMAGE
+                         and failed["status"] == "failed_operator_recovery_required"
+                         and failed["failure_phase"] == "secure_scratch"
+                         and failed["failure_class"] == "policy_refused"
+                         and failed["running_identity_verified"] is False
+                         and failed["health_verified"] is False
+                         and failed["production_execution_enabled"] is False)
+        _verify_precheckpoint_workspace(expected_generation, pair, signed, candidate)
+        digests = tuple(map(_bounded_hash, retained))
+        volume = "rcat-anyflip-stage-scratch-diagnostic-" + digests[1][7:]
+        labels = {"rcat.stage.scratch": SCRATCH_LABEL,
+                  "rcat.stage.rotation_inputs_sha256": _digest(pair)}
+        attempt = {"kind": "rcat.anyflip.stage.secure-scratch-diagnostic-attempt.v1",
+                   "source_commit": RECOVERY_SOURCE, "image_id": RECOVERY_IMAGE,
+                   "machine": machine, "standing": authority,
+                   "prior_grant": digests[0], "prior_attempt": digests[1],
+                   "prior_result": digests[2], "prior_history": _digest(history),
+                   "rotation_inputs_sha256": _digest(pair), "scratch": volume}
+
+        def recheck(*, started=True):
+            with _scratch_guard("recheck_history"):
+                _scratch_require(tuple(map(_bounded_raw, retained_paths)) == retained
+                                 and not os.path.lexists(accepted), "recheck_history")
+                # This authenticates historic grants with now=None. It does not
+                # authorize the spent recovery or assert its current freshness.
+                _recovery_history(old, failed, forward=TERMINAL_RECOVERY)
+            with _scratch_guard("recheck_authority"):
+                _scratch_require(check_authority() == authority, "recheck_authority")
+            with _scratch_guard("recheck_baseline"):
+                _scratch_require(_accepted_baseline() == (ANCHOR, ANCHOR_SLOT, BOUNDED_PREFIX),
+                                 "recheck_baseline")
+            with _scratch_guard("recheck_grant_identity"):
+                _scratch_require(_recovery_machine() == machine, "recheck_grant_identity")
+            with _scratch_guard("recheck_journal"):
+                _scratch_require((_bounded_json(_bounded_raw(marker)) == attempt if started
+                                  else not os.path.lexists(marker))
+                                 and not os.path.lexists(result), "recheck_journal")
+            with _scratch_guard("recheck_stopped_epoch"):
+                _scratch_require(_bounded_cold_snapshot(fixed, candidate) == snapshot,
+                                 "recheck_stopped_epoch")
+
+        def inspect_own():
+            rows = json.loads(_docker(fixed, ["volume", "inspect", volume]))
+            _bounded_require(type(rows) is list and len(rows) == 1 and type(rows[0]) is dict)
+            meta = rows[0]
+            _bounded_require(meta.get("Name") == volume and meta.get("Labels") == labels
+                             and meta.get("Driver") == meta.get("Scope") == "local"
+                             and meta.get("Options") in (None, {})
+                             and type(meta.get("CreatedAt")) is str and 0 < len(meta["CreatedAt"]) <= 64)
+            return meta
+
+        def volume_absent():
+            return volume not in _docker(fixed, ["volume", "ls", "--format", "{{.Name}}"]).splitlines()
+
+        recheck(started=False)
+        _bounded_require(volume != fixed.VOLUME and volume_absent())
+        _write_once(marker, attempt)
+        facts = {"kind": "rcat.anyflip.stage.secure-scratch-diagnostic-result.v1",
+                 "diagnostic_attempt_sha256": _digest(attempt), "source_commit": RECOVERY_SOURCE,
+                 "status": "REFUSED", "failure_guard": None, "cleanup": "NOT_CREATED",
+                 "unexecuted_checks": ["deployment_generation", "historical_grant_freshness"],
+                 "checkpoint_executed": False, "deployment_executed": False,
+                 "production_execution_enabled": False, "attributes_historical_failure": False}
+        phase = "diagnostic_recheck"
+        owned = None
+        try:
+            recheck()
+            phase = "diagnostic_create"
+            facts["cleanup"] = "HOLD_DO_NOT_REPEAT"
+            _bounded_require(volume_absent())
+            _bounded_require(_docker(fixed, ["volume", "create", "--driver", "local",
+                "--label", "rcat.stage.scratch=" + labels["rcat.stage.scratch"],
+                "--label", "rcat.stage.rotation_inputs_sha256=" + labels["rcat.stage.rotation_inputs_sha256"],
+                volume]) == volume)
+            owned = inspect_own()
+            phase = "secure_scratch"
+            _secure_new_scratch(fixed, {"scratch_created_at": owned["CreatedAt"],
+                "rotation_inputs_sha256": labels["rcat.stage.rotation_inputs_sha256"]},
+                volume=volume, recheck=recheck)
+            facts["status"] = "PASS"
+        except Exception as exc:
+            guard = getattr(exc, "_scratch_guard_id", None)
+            facts["failure_guard"] = guard if type(guard) is str and guard in _SCRATCH_GUARDS else phase
+        finally:
+            if owned is not None:
+                try:
+                    _bounded_require(inspect_own() == owned and not _docker(fixed,
+                        ["ps", "-aq", "--no-trunc", "--filter", "volume=" + volume]))
+                    _bounded_require(_docker(fixed, ["volume", "rm", volume]) == volume and volume_absent())
+                    facts["cleanup"] = "REMOVED"
+                except Exception:
+                    facts["status"] = "REFUSED"
+                    if facts["failure_guard"] is None:
+                        facts["failure_guard"] = "diagnostic_cleanup"
+            _write_once(result, facts)
+        return facts
 
 
 def bounded_terminal_recover(*, check_authority):
