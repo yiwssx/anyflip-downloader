@@ -1284,5 +1284,112 @@ class SecureScratchTransactionTests(unittest.TestCase):
                 run(case, expected_guard=expected)
 
 
+
+class SecureScratchDiagnosticTests(unittest.TestCase):
+    def test_diagnostic_uses_separate_write_once_paths_and_refuses_drift(self):
+        for fault in (None, "authority", "epoch", "cleanup", "tampered"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+                base = Path(temp)
+                grant, r3a, r3r, accepted = (base / f for f in ("grant", "r3-attempt", "r3-result", "accepted"))
+                pair = {"fixture": "retained rotation"}
+                candidate = {"source_commit": adapter.RECOVERY_SOURCE, "image_id": adapter.RECOVERY_IMAGE}
+                scope, stopped = {"scope": "existing standing"}, {"epoch": "unchanged"}
+                original = {"slot": "/original", "recovery": "/snapshot", "scratch_volume": "old"}
+                suffix = adapter._recovery_suffix(True, adapter.TERMINAL_RECOVERY)
+                old = {"generation": {**original, "slot": original["slot"]+suffix,
+                    "recovery": original["recovery"]+suffix, "scratch_volume": "old"+suffix, "reservation": str(r3a)},
+                    "rotation_inputs_sha256": adapter._digest(pair), "recovery": {"terminal_authority": scope}}
+                failed = {**candidate, "status": "failed_operator_recovery_required", "failure_phase": "secure_scratch",
+                          "failure_class": "policy_refused", "running_identity_verified": False,
+                          "health_verified": False, "production_execution_enabled": False}
+                for p, v in ((grant, {}), (r3a, old), (r3r, failed)):
+                    p.write_text(json.dumps(v))
+                retained = {p: p.read_bytes() for p in (grant, r3a, r3r)}
+                events, data, calls = [], {}, []
+                real_hash = adapter._bounded_hash
+
+                def mock(name, **kw):
+                    return stack.enter_context(patch.object(adapter, name, **kw))
+
+                def hash_raw(raw):
+                    if fault != "tampered" and raw == retained[grant]:
+                        return "sha256:36d8eb69d1208c6206281da5fdb2e96df5a7442fd6a8d23a79411338637eadca"
+                    return real_hash(raw)
+
+                def docker(fixed, args):
+                    events.append(tuple(args[:2]))
+                    if args[:2] == ["volume", "ls"]:
+                        return data.get("Name", "")
+                    if args[:2] == ["volume", "create"]:
+                        self.assertFalse(data)
+                        self.assertTrue(args[-1].startswith("rcat-anyflip-stage-scratch-diagnostic-"))
+                        data.update(Name=args[-1], Labels={"rcat.stage.scratch": adapter.SCRATCH_LABEL,
+                          "rcat.stage.rotation_inputs_sha256": adapter._digest(pair)}, Driver="local",
+                          Scope="local", Options=None, CreatedAt="fixture")
+                        return data["Name"]
+                    if args[0] == "ps":
+                        self.assertEqual(args[-1], "volume="+data["Name"])
+                        return "in-use" if fault == "cleanup" else ""
+                    self.assertEqual(args[-1], data["Name"])
+                    if args[:2] == ["volume", "inspect"]:
+                        return json.dumps([data])
+                    if args[:2] == ["volume", "rm"]:
+                        self.assertEqual(len(args), 3)
+                        name = data["Name"]
+                        data.clear()
+                        return name
+                    self.fail("external command not permitted")
+
+                def observe(fixed, request, *, volume, recheck):
+                    self.assertEqual(volume, data["Name"])
+                    self.assertEqual(request["scratch_created_at"], data["CreatedAt"])
+                    for i in range(3):
+                        if i == 1 and fault == "authority":
+                            check.return_value = {}
+                        if i == 1 and fault == "epoch":
+                            epoch.return_value = {}
+                        recheck()
+                        calls.append(i)
+
+                stack.enter_context(patch.object(adapter, "LOCK_DIR", base))
+                mock("_rotation_lock", side_effect=lambda: ExitStack())
+                mock("_helpers", return_value=HELPERS)
+                mock("_terminal_facts_locked", return_value=(candidate, {"rotation_inputs": pair}, stopped, {}, "", 0, {}, None))
+                mock("_failed_recovery_evidence", return_value=(candidate, original, pair, None, {}))
+                mock("_recovery_machine", return_value="fixture")
+                mock("bounded_recovery_paths", return_value=(grant, r3a, r3r, accepted))
+                mock("_bounded_raw", side_effect=lambda p: p.read_bytes())
+                mock("_bounded_hash", side_effect=hash_raw)
+                mock("_verify_precheckpoint_workspace")
+                mock("_recovery_history")
+                mock("_accepted_baseline", return_value=(adapter.ANCHOR, adapter.ANCHOR_SLOT, adapter.BOUNDED_PREFIX))
+                epoch = mock("_bounded_cold_snapshot", return_value=stopped)
+                mock("_secure_new_scratch", side_effect=observe)
+                mock("_docker", side_effect=docker)
+                executor = mock("_bounded_execute_locked", side_effect=AssertionError("must not execute"))
+                check = Mock(return_value=scope)
+                if fault == "tampered":
+                    with self.assertRaises(adapter.RotationRefused):
+                        adapter.bounded_secure_scratch_diagnostic(check_authority=check)
+                    self.assertEqual(events, [])
+                    continue
+                result = adapter.bounded_secure_scratch_diagnostic(check_authority=check)
+                expected = {"authority": "recheck_authority", "epoch": "recheck_stopped_epoch",
+                            "cleanup": "diagnostic_cleanup"}.get(fault)
+                self.assertEqual(result["status"], "REFUSED" if expected else "PASS")
+                self.assertEqual(result["failure_guard"], expected)
+                self.assertEqual(result["cleanup"], "HOLD_DO_NOT_REPEAT" if fault == "cleanup" else "REMOVED")
+                self.assertEqual(result["unexecuted_checks"], ["deployment_generation", "historical_grant_freshness"])
+                self.assertFalse(result["deployment_executed"] or result["checkpoint_executed"])
+                self.assertEqual({p: p.read_bytes() for p in retained}, retained)
+                self.assertFalse(accepted.exists())
+                executor.assert_not_called()
+                if not fault:
+                    self.assertEqual(calls, [0, 1, 2])
+                before = events[:]
+                with self.assertRaises(adapter.RotationRefused):
+                    adapter.bounded_secure_scratch_diagnostic(check_authority=check)
+                self.assertEqual(events, before)
+
 if __name__ == "__main__":
     unittest.main()
