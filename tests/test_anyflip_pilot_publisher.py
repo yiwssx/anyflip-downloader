@@ -234,7 +234,7 @@ class ReviewedProductTests(unittest.TestCase):
         git("init", "--initial-branch=main")
         git("config", "user.email", "stage-test@example.invalid")
         git("config", "user.name", "stage regression")
-        self.write("web/readability.css", "p { line-height: 1.4; }")
+        self.write("pdf_output.go", "before")
         self.write("frontend/src/App.svelte", "<p>Before</p>")
         self.write("frontend/src/app.css", ":root { color: black; }")
         self.anchor = self.commit("accepted setup")
@@ -242,8 +242,8 @@ class ReviewedProductTests(unittest.TestCase):
         self.write("frontend/src/JobProgress.svelte", "<progress value={0} />")
         (self.root / "frontend/src/app.css").unlink()
         self.first = self.commit("frontend update")
-        self.write("web/readability.css", "p { line-height: 1.6; }")
-        self.source = self.commit("Embedded readability update")
+        self.write("pdf_output.go", "after")
+        self.source = self.commit("PDF formatting update")
         self.now = datetime(2026, 12, 2, tzinfo=timezone.utc)
         self.repo = dict(id=guard.REPOSITORY_ID, full_name=guard.REPOSITORY, private=False)
 
@@ -311,7 +311,7 @@ class ReviewedProductTests(unittest.TestCase):
         for path in (".github/workflows/release.yml", "deploy/staging/compose.yaml",
                      "frontend/package-lock.json", "frontend/src/lib/admin/client.ts",
                      "frontend/src/lib/AuthPage.svelte", "frontend/src/.secret.css",
-                     "frontend/src/token.pem", "network_policy.go", "web_google.go", "pdf_output.go",
+                     "frontend/src/token.pem", "network_policy.go", "web_google.go",
                      "go.mod", "Dockerfile.svelte", "README.md"):
             self.git("reset", "--hard", base)
             self.write("web/readability.css", "p { line-height: 1.8; }")

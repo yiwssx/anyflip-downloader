@@ -69,6 +69,8 @@ REVIEWED_PR = 153
 CI_ID = 393061502
 CI_JOBS = {"build", "Docker Compose smoke test"}
 OID = re.compile(r"[0-9a-f]{40}")
+PRODUCT_GO = frozenset(b"""anyflip.go configjs.go image_download.go image_quality.go job.go
+pdf_exif.go pdf_output.go resume.go web_error.go webp_color.go workspace.go""".split())
 PRODUCT_WEB = frozenset(b"""web/app.js web/favicon.svg web/index.html web/logo.svg
 web/readability.css web/style.css web/tokens.css web/workspace.js""".split())
 PRODUCT_SEGMENT = re.compile(rb"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
@@ -78,7 +80,7 @@ RAW_EDGE = re.compile(rb":([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([
 
 
 def product_delta(rows):
-    """Require a real UI delta; Go tests run inside the attestation job, so Go is excluded."""
+    """Require a genuine regular-file delta within the existing Stage product."""
     need(len(rows) >= 3 and len(rows) % 2 == 1 and rows[-1] == b"")
     seen = set()
     for header, path in zip(rows[:-1:2], rows[1:-1:2]):
@@ -95,7 +97,7 @@ def product_delta(rows):
             or status == b"D" and (old_mode, new_mode) == (regular, absent)
             and old_oid != zero and new_oid == zero
         ))
-        if path in PRODUCT_WEB:
+        if path in PRODUCT_GO or path in PRODUCT_WEB:
             need(status == b"M")
         else:
             need(path.startswith(b"frontend/src/") and path.endswith((b".svelte", b".ts", b".css")))

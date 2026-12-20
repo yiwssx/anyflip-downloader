@@ -229,3 +229,98 @@ class SignedDockerArchiveTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReleaseHandoffTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.checkout = SCRIPT.parents[1]
+        self.dist = Path(tmp.name)
+        self.version = "v0.2.0-rc.115"
+        self.stage = self.dist / "staging" / FILENAME
+        self.stage.parent.mkdir()
+        self.valid_stage()
+        for name, source in {"RELEASE_CHECKLIST.md": "docs/RELEASE_CHECKLIST.md",
+                             "CHANGELOG.md": "CHANGELOG.md"}.items():
+            (self.dist / name).write_bytes((self.checkout / source).read_bytes())
+        self.cli = []
+        for target in ("linux_amd64", "linux_arm64", "windows_amd64.exe", "darwin_arm64"):
+            name = f"anyflip-downloader_{self.version}_{target}"
+            (self.dist / name).write_text(target)
+            self.cli.append(name)
+        self.write_cli_sums()
+        spec = importlib.util.spec_from_file_location(
+            "handoff", self.checkout / "scripts/check-anyflip-release-handoff.py")
+        self.guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.guard)
+
+    def valid_stage(self, **changes):
+        digest, image = create_archive(self.stage, labels={
+            "org.opencontainers.image.source": "https://github.com/yiwssx/anyflip-downloader",
+            "th.ac.rcat.anyflip.frontend": "svelte-only",
+        }, **changes)
+        self.stage.with_suffix(".tar.sha256").write_text(f"{digest[7:]}  {FILENAME}\n")
+        self.stage.with_suffix(".tar.image-id").write_text(image+"\n")
+        self.stage.with_suffix(".tar.source-sha").write_text(SOURCE+"\n")
+
+    def write_cli_sums(self):
+        expected = "".join(f"{hashlib.sha256((self.dist / name).read_bytes()).hexdigest()}  {name}\n"
+                           for name in sorted(self.cli))
+        (self.dist / "SHA256SUMS").write_text(expected)
+
+    def verify(self):
+        return self.guard.validate(self.dist, self.checkout, self.version, SOURCE)
+
+    def test_transported_bytes_bound_even_when_internal_checksums_are_replaced(self):
+        digest = self.verify()
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        self.assertEqual(digest, self.verify())
+        (self.dist / self.cli[0]).write_text("changed transport payload")
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.write_cli_sums()
+        self.assertNotEqual(digest, self.verify())
+
+    def test_foreign_image_with_recomputed_checksum_refused_before_signing(self):
+        self.valid_stage(source="a"*40)
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_coherent_digest_with_corrupt_oci_layer_refused(self):
+        self.valid_stage(corrupt_layer=True)
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_wrong_source_version_extra_files_and_symlink_refused(self):
+        with self.assertRaises(ValueError):
+            self.guard.validate(self.dist, self.checkout, "v0.2.0-rc.119", SOURCE)
+        with self.assertRaises(ValueError):
+            self.guard.validate(self.dist, self.checkout, self.version, "a"*40)
+        extra = self.dist / "unexpected.py"
+        extra.write_text("print('not executable by verifier')")
+        with self.assertRaises(ValueError):
+            self.verify()
+        extra.unlink()
+        p = self.dist / self.cli[0]
+        p.unlink()
+        p.symlink_to(self.dist / self.cli[1])
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_workflow_does_not_execute_candidate_with_attestation_permission(self):
+        workflow = (self.checkout / ".github/workflows/release.yml").read_text()
+        build, signing = workflow.split("\n  attest:\n")
+        self.assertIn("go test -race -count=1 ./...", build)
+        self.assertIn('docker build --platform linux/amd64', build)
+        self.assertNotIn("id-token: write", build)
+        self.assertNotIn("attestations: write", build)
+        self.assertIn("name: Validate, attest and package candidate", signing)
+        self.assertIn("needs: candidate", signing)
+        self.assertIn("id-token: write", signing)
+        self.assertNotIn("go test", signing)
+        self.assertNotIn("docker run", signing)
+        self.assertNotIn("docker build", signing)
+        self.assertIn("${{ needs.candidate.outputs.handoff-digest }}", signing)
+        self.assertIn('test "$actual" = "$HANDOFF_DIGEST"', signing)
+        self.assertIn("anyflip-candidate-${{ ", signing)
