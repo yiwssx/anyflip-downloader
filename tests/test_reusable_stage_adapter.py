@@ -448,8 +448,8 @@ class BoundedScratchPermissionTests(unittest.TestCase):
         real_fstat = os.fstat
         def root_stat(fd):
             st = real_fstat(fd)
-            return types.SimpleNamespace(st_dev=st.st_dev, st_ino=st.st_ino,
-                                         st_mode=st.st_mode, st_uid=0, st_gid=0)
+            return types.SimpleNamespace(**{k: (0 if k in ("st_uid", "st_gid") else getattr(st, k))
+                                             for k in dir(st) if k.startswith("st_")})
 
         stack.enter_context(patch.object(adapter, "SCRATCH_VOLUME", self.name))
         stack.enter_context(patch.object(adapter, "_docker", side_effect=docker))
