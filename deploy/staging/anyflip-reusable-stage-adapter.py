@@ -594,14 +594,18 @@ def _scratch_require(ok, code, *, reason="bounded AnyFlip policy or custody diff
             raise RotationRefused(reason)
 
 
-def _scratch_volume_path(fixed, request, *, volume=None):
-    """Verify Docker identity, containment and non-use before private-mode checks."""
-    volume = SCRATCH_VOLUME if volume is None else volume
+def _scratch_volume_inspect(fixed, volume):
     with _scratch_guard("inspect"):
         rows = json.loads(_docker(fixed, ["volume", "inspect", volume]))
-    _scratch_require(isinstance(rows, list) and len(rows) == 1, "inspect_shape",
+    _scratch_require(type(rows) is list and len(rows) == 1 and type(rows[0]) is dict, "inspect_shape",
                      reason="separately provisioned scratch volume unavailable")
-    meta = rows[0]
+    return rows[0]
+
+
+def _scratch_volume_path(fixed, request, *, volume=None, metadata_seen=None):
+    """Verify Docker identity, containment and non-use before private-mode checks."""
+    volume = SCRATCH_VOLUME if volume is None else volume
+    meta = _scratch_volume_inspect(fixed, volume)
     with _scratch_guard("docker_root"):
         path = Path(_docker(fixed, ["info", "--format", "{{.DockerRootDir}}"])) / "volumes" / volume / "_data"
     with _scratch_guard("ancestry"):
@@ -623,6 +627,8 @@ def _scratch_volume_path(fixed, request, *, volume=None):
                          "volume_in_use", reason=reason)
     with _scratch_guard("data_mount_topology"):
         _no_mount_below(path)
+    if metadata_seen is not None:
+        metadata_seen.append(meta)
     return path
 
 
@@ -648,6 +654,34 @@ def _prepare_bounded_scratch(fixed, request, source, recheck, *, recovery=False,
                      and request["scratch_volume"] == SCRATCH_VOLUME
                      and SCRATCH_VOLUME != fixed.VOLUME, "generation")
     return _secure_new_scratch(fixed, request, volume=None, recheck=recheck)
+
+
+def _bind_scratch_mode_transition(request, before, after, p0, p1, d0, d1):
+    """Prove Moby local CreatedAt drift only from our descriptor-bound chmod."""
+    def stable(st):
+        return (st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_nlink,
+                st.st_size, st.st_mtime_ns)
+    _scratch_require(stat.S_IMODE(p0.st_mode) == 0o701 and stat.S_IMODE(p1.st_mode) == 0o700
+                     and stable(p0) == stable(p1) and p1.st_ctime_ns >= p0.st_ctime_ns
+                     and (stable(d0), d0.st_mode, d0.st_ctime_ns) ==
+                         (stable(d1), d1.st_mode, d1.st_ctime_ns), "private_mode_transition")
+    old, new = before.get("CreatedAt"), after.get("CreatedAt")
+    _scratch_require(type(old) is str and type(new) is str
+                     and old == request["scratch_created_at"], "volume_created_at")
+    _scratch_require({**before, "CreatedAt": new} == after, "unchanged_path")
+    if new == old:
+        return
+    stamp = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})\Z")
+    m0, m1 = stamp.fullmatch(old), stamp.fullmatch(new)
+    _scratch_require(m0 is not None and m1 is not None and m0[1] == m1[1], "volume_created_at")
+    with _scratch_guard("volume_created_at"):
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        def seconds(raw):
+            delta = datetime.fromisoformat(raw) - epoch
+            return delta.days * 86400 + delta.seconds
+        _scratch_require(seconds(old) == p0.st_ctime_ns // 1_000_000_000
+                         and seconds(new) == p1.st_ctime_ns // 1_000_000_000, "volume_created_at")
+    request["scratch_created_at"] = new
 
 
 def _secure_new_scratch(fixed, request, *, volume, recheck):
@@ -699,8 +733,19 @@ def _secure_new_scratch(fixed, request, *, volume, recheck):
             parent = fresh(parent_fd, data_fd)
             with _scratch_guard("private_mode_transition"):
                 if stat.S_IMODE(parent.st_mode) == 0o701:
+                    selected = SCRATCH_VOLUME if volume is None else volume
+                    before = []
+                    _scratch_require(_scratch_volume_path(fixed, request, volume=selected,
+                                     metadata_seen=before) == path, "unchanged_path")
+                    p0 = fresh(parent_fd, data_fd)
+                    d0 = os.fstat(data_fd)
+                    _scratch_require(stat.S_IMODE(p0.st_mode) == 0o701, "private_mode_transition")
                     os.fchmod(parent_fd, 0o700)
                     os.fsync(parent_fd)
+                    p1 = fresh(parent_fd, data_fd)
+                    d1 = os.fstat(data_fd)
+                    after = _scratch_volume_inspect(fixed, selected)
+                    _bind_scratch_mode_transition(request, before[0], after, p0, p1, d0, d1)
                 _scratch_require(stat.S_IMODE(fresh(parent_fd, data_fd).st_mode) == 0o700,
                                  "private_mode_transition")
             _scratch_require(private_read() == path, "unchanged_path")
@@ -2275,6 +2320,7 @@ def bounded_secure_scratch_diagnostic(*, check_authority):
                        "rotation_inputs_sha256": labels["rcat.stage.rotation_inputs_sha256"]}
             scratch_identity = _diagnostic_scratch_identity(fixed, request, volume)
             _secure_new_scratch(fixed, request, volume=volume, recheck=recheck)
+            owned = {**owned, "CreatedAt": request["scratch_created_at"]}
             facts["status"] = "PASS"
         except Exception as exc:
             guard = getattr(exc, "_scratch_guard_id", None)
