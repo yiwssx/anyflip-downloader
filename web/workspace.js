@@ -89,7 +89,7 @@
     } catch(e) {
       if (version !== generation || currentJob !== jobID) return;
       if (e.authExpired) {
-        // The token workspace remains visible: let the user correct credentials.
+        // Internal authorization loss stops this poll; no credential UI is exposed.
         // Google mode already hides this workspace via its authentication adapter.
         stopPolling();
         $('startButton').disabled = false;
@@ -117,7 +117,7 @@
     stopPolling();
     currentJob = id;
     failures = 0;
-    $('jobReference').textContent = 'Job ID: '+id;
+    $('jobReference').textContent = 'รหัสรายการ: '+id;
     $('jobReference').hidden = false;
     $('jobPanel').hidden = false;
     $('cancelButton').hidden = false;
@@ -153,7 +153,7 @@
       const details=document.createElement('div');details.className='history-details';
       const id=document.createElement('span');id.className='history-id';
       id.textContent='งาน #'+job.id.slice(0,8);
-      id.title='Job ID: '+job.id;
+      id.title='รหัสรายการ: '+job.id;
       const pages=document.createElement('span');pages.className='history-pages';
       pages.textContent=(job.completed||0)+' / '+(job.total||0)+' หน้า'+(job.archived?' · ประวัติย้อนหลัง':'');
       details.append(id,pages);

@@ -117,7 +117,7 @@ test('desktop: CSP, create, progress and image-based PDF download', { timeout: 4
     await page.locator('#bestQuality').check();
     await page.locator('#startButton').click();
     await page.locator('#downloadButton').waitFor({ state: 'visible', timeout: 10000 });
-    assert.equal(await page.locator('#jobReference').textContent(), 'Job ID: ' + ids.desktop);
+    assert.equal(await page.locator('#jobReference').textContent(), 'รหัสรายการ: ' + ids.desktop);
     assert.equal(await page.locator('#pageCount').textContent(), '2 / 2 หน้า');
     await page.waitForFunction(() => document.querySelector('#statTotal')?.textContent === '1');
     assert.equal(await page.locator('#statDone').textContent(), '1');
@@ -242,7 +242,7 @@ test('mobile: batch jobs, cancellation, history and retry', { timeout: 45_000 },
     await retry.waitFor({ state: 'visible' });
     await activateVisibleControl(retry);
     await page.locator('#downloadButton').waitFor({ state: 'visible', timeout: 10000 });
-    assert.equal(await page.locator('#jobReference').textContent(), 'Job ID: ' + activeID);
+    assert.equal(await page.locator('#jobReference').textContent(), 'รหัสรายการ: ' + activeID);
     assert.equal(retries, 1);
     assert.ok(await page.locator('#historyList').isVisible());
     await page.locator('#historyFilter').selectOption('completed');

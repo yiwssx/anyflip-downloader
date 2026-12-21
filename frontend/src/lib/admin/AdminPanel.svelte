@@ -227,7 +227,7 @@
                   </td>
                   <td class="px-4 py-3 font-mono text-xs" title={job.id}>{job.id.slice(0,12)}</td>
                   <td class="px-4 py-3 font-mono text-xs" title={job.owner}>{job.owner?job.owner.slice(0,12)+"…":"งานเดิม"}</td>
-                  <td class="px-4 py-3">{STAGE_LABEL[job.stage]}{job.errorCode?" · "+job.errorCode:""}</td>
+                  <td class="px-4 py-3">{STAGE_LABEL[job.stage]}</td>
                   <td class="px-4 py-3 tabular-nums">{job.completed}/{job.total}</td>
                   <td class="px-4 py-3 whitespace-nowrap">{dateText(job.created)}</td>
                 </tr>
