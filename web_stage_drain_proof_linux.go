@@ -55,6 +55,8 @@ type stageProofExpectation struct {
 	AuthorityDigest string
 	ReleaseDigest string
 	Candidate stageProofCandidate
+	AuthorityIssued time.Time
+	AuthorityExpires time.Time
 }
 
 func validStageProofDigest(s string) bool {
@@ -63,7 +65,7 @@ func validStageProofDigest(s string) bool {
 
 func validStageProof(raw []byte, reservation stageDrainReservation, expected stageProofExpectation, now time.Time) bool {
 	if !reservation.Binding.valid() || !validStageProofDigest(expected.AuthorityDigest) ||
-		!validStageProofDigest(expected.ReleaseDigest) || !validStageProofDigest(reservation.JournalDigest) {
+		(expected.ReleaseDigest != "" && !validStageProofDigest(expected.ReleaseDigest)) || !validStageProofDigest(reservation.JournalDigest) {
 		return false
 	}
 	sum := sha256.Sum256(raw)
@@ -85,7 +87,7 @@ func validStageProof(raw []byte, reservation stageDrainReservation, expected sta
 	d.DisallowUnknownFields()
 	if d.Decode(&row) != nil || row.Kind != "rcat.hda08.anyflip-handoff-reservation.v1" ||
 		row.DeploymentExecuted == nil || *row.DeploymentExecuted || len(row.Lanes) != 1 ||
-		row.AuthorityDigest != expected.AuthorityDigest || row.ReleaseDigest != expected.ReleaseDigest ||
+		row.AuthorityDigest != expected.AuthorityDigest || !validStageProofDigest(row.ReleaseDigest) ||
 		expected.Candidate.Target != "rcat-anyflip-stage" || row.Lanes["anyflip-web"] != expected.Candidate {
 		return false
 	}
@@ -101,7 +103,25 @@ func validStageProof(raw []byte, reservation stageDrainReservation, expected sta
 		return false
 	}
 	latest, err := time.Parse(time.RFC3339, row.Expires)
-	return err == nil && !reservation.Expires.After(latest) && latest.UTC().Format(time.RFC3339) == row.Expires
+	if err != nil || reservation.Expires.After(latest) || latest.UTC().Format(time.RFC3339) != row.Expires {
+		return false
+	}
+	if expected.ReleaseDigest != "" {
+		return row.ReleaseDigest == expected.ReleaseDigest
+	}
+	// The pre-hold enrollment cannot know the durable journal issued time.
+	// Recompute the exact release digest using independently protected contents.
+	end := issued.Add(30 * time.Minute)
+	if expected.AuthorityExpires.Before(end) {
+		end = expected.AuthorityExpires
+	}
+	if expected.AuthorityIssued.IsZero() || issued.Before(expected.AuthorityIssued) || !latest.Equal(end) {
+		return false
+	}
+	exact, err := json.Marshal(map[string]any{"kind": "rcat.hda08.exact-native-stage.v1",
+		"issued": row.Issued, "expires": row.Expires, "lanes": object["lanes"]})
+	sumExact := sha256.Sum256(exact)
+	return err == nil && row.ReleaseDigest == "sha256:"+hex.EncodeToString(sumExact[:])
 }
 
 func sameStageProofStat(a, b syscall.Stat_t) bool {

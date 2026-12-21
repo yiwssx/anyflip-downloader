@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"fmt"
 	"net"
 	"os"
 	"syscall"
@@ -40,10 +41,12 @@ func prepareStageDrain(ctx context.Context, req stageDrainRequest) (string, erro
 func exchangeStageDrain(ctx context.Context, conn *net.UnixConn, req stageDrainRequest, expected syscall.Ucred) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	validOp := req.Operation == "acquire" || req.Operation == "status" || req.Operation == "release" || req.Operation == "commit"
+	validOp := req.Operation == "acquire" || req.Operation == "status" || req.Operation == "release" || req.Operation == "commit" || req.Operation == "enroll"
 	if req.Operation == "commit" {
 		validOp = req.Expires != nil && validStageProofDigest(req.JournalDigest)
-	} else if req.Expires != nil || req.JournalDigest != "" {
+	} else if req.Operation == "enroll" {
+		validOp = req.Enrollment != nil && req.Expires != nil && req.JournalDigest == ""
+	} else if req.Expires != nil || req.JournalDigest != "" || req.Enrollment != nil {
 		validOp = false
 	}
 	actual := stageDrainPeerCred(conn)
@@ -70,6 +73,10 @@ func exchangeStageDrain(ctx context.Context, conn *net.UnixConn, req stageDrainR
 		if req.Operation == "acquire" || req.Operation == "status" {
 			return result, nil
 		}
+	case "enrolled":
+		if req.Operation == "enroll" {
+			return result, nil
+		}
 	case "committed":
 		if req.Operation == "commit" {
 			return result, nil
@@ -80,4 +87,28 @@ func exchangeStageDrain(ctx context.Context, conn *net.UnixConn, req stageDrainR
 		}
 	}
 	return "", errStageDrainClient
+}
+
+func maybeNativeStageDrainClient() bool {
+	const command = "--internal-stage-drain-client"
+	if len(os.Args) < 2 || os.Args[1] != command {
+		return false
+	}
+	if len(os.Args) != 2 || os.Getenv(stageHandoffEnable) != "hda08-v1" ||
+		os.Getenv("ANYFLIP_AUTH_MODE") != "token" || os.Geteuid() != 0 || os.Getegid() != 10001 {
+		fmt.Fprintln(os.Stderr, "private Stage drain refused")
+		os.Exit(1)
+	}
+	req, ok := readStageDrainRequest(os.Stdin)
+	if !ok {
+		fmt.Fprintln(os.Stderr, "private Stage drain refused")
+		os.Exit(1)
+	}
+	reply, err := prepareStageDrain(context.Background(), req)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "private Stage drain refused")
+		os.Exit(1)
+	}
+	fmt.Println(reply)
+	return true
 }

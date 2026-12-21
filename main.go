@@ -67,7 +67,7 @@ func init() {
 }
 
 func main() {
-	if maybeStageProofWriter() {
+	if maybeStageProofWriter() || maybeNativeStageDrainClient() {
 		return
 	}
 	flag.Parse()

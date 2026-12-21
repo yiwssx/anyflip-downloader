@@ -38,6 +38,7 @@ type stageDrainRequest struct {
 	Binding stageDrainBinding `json:"binding"`
 	JournalDigest string `json:"journal_digest,omitempty"`
 	Expires *time.Time `json:"expires,omitempty"`
+	Enrollment *stageDrainEnrollment `json:"enrollment,omitempty"`
 }
 
 type stageDrainBridge struct {
@@ -152,6 +153,15 @@ func (b *stageDrainBridge) serve(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	defer func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.releaseLocked()
+	}()
+	return serveStageDrainSocket(ctx, b.servePeer)
+}
+
+func serveStageDrainSocket(ctx context.Context, handle func(context.Context, *net.UnixConn)) error {
 	if err := os.Mkdir(stageDrainDir, 0750); err != nil {
 		return err // Never reuse, unlink, or listen in a preexisting directory.
 	}
@@ -171,17 +181,12 @@ func (b *stageDrainBridge) serve(ctx context.Context) error {
 	// must additionally be UID 0. No HTTP/TCP listener or user-token action.
 	stop := context.AfterFunc(ctx, func() { _ = l.Close() })
 	defer stop()
-	defer func() {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		b.releaseLocked()
-	}()
 	for {
 		c, err := l.AcceptUnix()
 		if err != nil {
 			return err
 		}
-		b.servePeer(ctx, c)
+		handle(ctx, c)
 	}
 }
 
@@ -211,7 +216,7 @@ func (b *stageDrainBridge) servePeer(ctx context.Context, c *net.UnixConn) {
 }
 
 func readStageDrainRequest(src io.Reader) (stageDrainRequest, bool) {
-	const limit = 1024
+	const limit = 2048
 	var req stageDrainRequest
 	// A synthetic EOF exactly at the size cap must not conceal a suffix.
 	// The peer must half-close its write side after the one JSON object.
@@ -223,6 +228,9 @@ func readStageDrainRequest(src io.Reader) (stageDrainRequest, bool) {
 	d.DisallowUnknownFields()
 	var extra any
 	if d.Decode(&req) != nil || d.Decode(&extra) != io.EOF {
+		return stageDrainRequest{}, false
+	}
+	if len(data) > 1024 && req.Operation != "enroll" {
 		return stageDrainRequest{}, false
 	}
 	return req, true
@@ -275,6 +283,9 @@ func (b *stageDrainBridge) commitEmpty(ctx context.Context, reservation stageDra
 }
 
 func (b *stageDrainBridge) handleStageDrainRequest(ctx context.Context, req stageDrainRequest) string {
+	if req.Enrollment != nil {
+		return "refused"
+	}
 	if req.Operation != "commit" {
 		if req.JournalDigest != "" || req.Expires != nil {
 			return "refused"
