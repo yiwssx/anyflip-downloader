@@ -214,3 +214,193 @@ class ReviewedMainTests(unittest.TestCase):
         pr["merged_by"]={"id":1}
         with self.assertRaises(ValueError):
             check()
+
+
+class ReviewedProductTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone
+        from subprocess import run
+        from tempfile import TemporaryDirectory
+
+        workspace = TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.root = Path(workspace.name)
+
+        def git(*args):
+            return run(("git", "--no-replace-objects", *args), cwd=self.root,
+                       check=True, capture_output=True, timeout=20).stdout
+
+        self.git = git
+        git("init", "--initial-branch=main")
+        git("config", "user.email", "stage-test@example.invalid")
+        git("config", "user.name", "stage regression")
+        self.write("pdf_output.go", "before")
+        self.write("frontend/src/App.svelte", "<p>Before</p>")
+        self.write("frontend/src/app.css", ":root { color: black; }")
+        self.anchor = self.commit("accepted setup")
+        self.write("frontend/src/App.svelte", "<p>After</p>")
+        self.write("frontend/src/JobProgress.svelte", "<progress value={0} />")
+        (self.root / "frontend/src/app.css").unlink()
+        self.first = self.commit("frontend update")
+        self.write("pdf_output.go", "after")
+        self.source = self.commit("PDF formatting update")
+        self.now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        self.repo = dict(id=guard.REPOSITORY_ID, full_name=guard.REPOSITORY, private=False)
+
+    def write(self, name, contents):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents)
+
+    def commit(self, name):
+        self.git("add", "--all")
+        self.git("commit", "-m", name)
+        return self.git("rev-parse", "HEAD").strip().decode()
+
+    def fixture(self, mode="reviewed-product:", *, owner=guard.OWNER_ID, tree_override=None,
+              **changes):
+        env = dict(PILOT_BASE=mode+self.anchor, GITHUB_SHA=self.source,
+                   PILOT_ISSUED_AT="2026-12-01T00:00:00Z",
+                   PILOT_EXPIRES_AT="2026-12-03T00:00:00Z",
+                   CANDIDATE_VERSION="v0.2.0-rc.120", GITHUB_EVENT_NAME="push",
+                   GITHUB_REF="refs/heads/main", GITHUB_ACTOR="yiwssx",
+                   GITHUB_ACTOR_ID=str(guard.OWNER_ID), GITHUB_TRIGGERING_ACTOR="yiwssx",
+                   GITHUB_RUN_ATTEMPT="1")
+        env.update(changes)
+        base = self.git("rev-parse", self.source+"^").strip().decode()
+        event = dict(before=base, after=self.source, ref="refs/heads/main", forced=False,
+                     deleted=False, repository=self.repo, sender={"id": guard.OWNER_ID})
+        rows = {"/git/ref/heads/main": {"object": {"sha": self.source}}}
+        for number, raw in enumerate(self.git("rev-list", self.anchor+".."+self.source).splitlines(), 1):
+            source = raw.decode()
+            head = f"{number:040x}"
+            merged = dict(number=number, state="closed", merged=True, draft=False,
+                          merged_at="2026-12-01T03:00:00Z", merged_by={"id": owner},
+                          head=dict(sha=head, repo=self.repo),
+                          base=dict(ref="main", repo=self.repo), merge_commit_sha=source)
+            rows["/commits/"+source+"/pulls?per_page=100"] = [merged]
+            rows["/pulls/"+str(number)] = merged
+            rows["/git/commits/"+head] = {
+                "sha": head, "tree": {"sha": tree_override or self.git("rev-parse", source+"^{tree}").strip().decode()},
+            }
+        return env, event, rows
+
+    def check(self, **kwargs):
+        env, event, rows = self.fixture(**kwargs)
+        return guard.validate(env, event, self.git, self.now, rows.__getitem__)
+
+    def test_real_git_two_edges_and_exact_rc_sequence(self):
+        self.assertEqual(self.check(), "v0.2.0-rc.121")
+        self.git("reset", "--hard", self.first)
+        self.source = self.first
+        self.assertEqual(self.check(), "v0.2.0-rc.120")
+
+    def test_real_git_legacy_pilot_cannot_use_product_scope(self):
+        with self.assertRaises(ValueError):
+            self.check(mode="reviewed-main:")
+
+    def test_real_git_owner_tree_replay_and_window_required(self):
+        for changes in (dict(owner=1), dict(tree_override="e"*40),
+                        dict(GITHUB_RUN_ATTEMPT="2"), dict(PILOT_REVIEWED_PR_HEAD="d"*40),
+                        dict(PILOT_EXPIRES_AT="2026-12-01T05:59:00Z")):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.check(**changes)
+
+    def test_real_git_protected_mixed_change_refused(self):
+        base = self.source
+        for path in (".github/workflows/release.yml", "deploy/staging/compose.yaml",
+                     "frontend/package-lock.json", "frontend/src/lib/admin/client.ts",
+                     "frontend/src/lib/AuthPage.svelte", "frontend/src/.secret.css",
+                     "frontend/src/token.pem", "network_policy.go", "web_google.go",
+                     "go.mod", "Dockerfile.svelte", "README.md"):
+            self.git("reset", "--hard", base)
+            self.write("web/readability.css", "p { line-height: 1.8; }")
+            self.write(path, "protected content")
+            self.source = self.commit("mixed change")
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.check()
+
+    def test_real_git_symlink_and_executable_refused(self):
+        base = self.source
+        app = self.root / "frontend/src/App.svelte"
+        app.unlink()
+        app.symlink_to("/some/other/file")
+        self.source = self.commit("symlink")
+        with self.assertRaises(ValueError):
+            self.check()
+        self.git("reset", "--hard", base)
+        app.chmod(0o755)
+        self.source = self.commit("executable")
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_modes_cannot_be_armed_by_this_publisher_patch(self):
+        # The source-only publisher patch must not itself make a product release.
+        self.write(".github/workflows/release.yml", "control-only change")
+        self.write("scripts/anyflip-pilot-publisher.py", "control-only change")
+        self.source = self.commit("control-only")
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_actual_publisher_cli_with_exact_ci(self):
+        import io
+        import json
+        import os
+        import runpy
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        env, event, rows = self.fixture()
+        actual_now = guard.datetime.now(guard.timezone.utc)
+        start = actual_now - timedelta(minutes=2)
+        end = actual_now + timedelta(minutes=2)
+        timestamp = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        env.update(PILOT_ISSUED_AT=timestamp(start), PILOT_EXPIRES_AT=timestamp(end))
+        for row in rows.values():
+            if isinstance(row, dict) and "merged_at" in row:
+                row["merged_at"] = timestamp(start + timedelta(minutes=1))
+        query = ("/actions/workflows/" + str(guard.CI_ID) + "/runs?head_sha=" + self.source
+                 + "&branch=main&event=push&per_page=5")
+        jobs = "/actions/runs/11/jobs?filter=latest&per_page=30"
+        rows[query] = dict(total_count=1, workflow_runs=[
+            dict(head_sha=self.source, head_branch="main", event="push", workflow_id=guard.CI_ID,
+                 id=11, run_attempt=1, repository=self.repo, head_repository=self.repo,
+                 status="completed", conclusion="success"),
+        ])
+        rows[jobs] = dict(total_count=2, jobs=[
+            dict(name=name, head_sha=self.source, run_id=11, status="completed", conclusion="success")
+            for name in sorted(guard.CI_JOBS)
+        ])
+        calls = []
+
+        class FixtureOpener:
+            def open(opener, request, *, timeout):
+                prefix = "https://api.github.com/repos/" + guard.REPOSITORY
+                self.assertTrue(request.full_url.startswith(prefix))
+                path = request.full_url[len(prefix):]
+                calls.append(path)
+                return io.BytesIO(json.dumps(rows[path]).encode("ascii"))
+
+        with TemporaryDirectory() as temp:
+            event_file = Path(temp)/"event.json"
+            output_file = Path(temp)/"output"
+            event_file.write_text(json.dumps(event))
+            env.update(GITHUB_EVENT_PATH=str(event_file), GITHUB_OUTPUT=str(output_file))
+            cwd = Path.cwd()
+            try:
+                os.chdir(self.root)
+                with patch.dict(os.environ, env, clear=False), patch("urllib.request.build_opener", return_value=FixtureOpener()):
+                    runpy.run_path(guard.__file__, run_name="__main__")
+                    self.assertEqual(output_file.read_text(), "version=v0.2.0-rc.121\n")
+                    self.assertEqual(calls.count(query), 1)
+                    self.assertEqual(calls.count(jobs), 1)
+                    # The CLI revalidates owner/tree/history after CI.
+                    self.assertEqual(calls.count("/pulls/1"), 2)
+                    output_file.unlink()
+                    rows[jobs]["jobs"][0]["conclusion"] = "failure"
+                    with self.assertRaises(ValueError):
+                        runpy.run_path(guard.__file__, run_name="__main__")
+                    self.assertFalse(output_file.exists())
+            finally:
+                os.chdir(cwd)
