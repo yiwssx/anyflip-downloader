@@ -198,3 +198,7 @@ jobs:
         docker compose -f deploy/staging/compose.handoff.yaml up --detach
         stage_id="$(docker inspect rcat-anyflip-staging-anyflip-web-1 --format '{{.Id}}')"
         python3 scripts/ci-anyflip-handoff.py "$stage_id"
+        docker compose -f deploy/staging/compose.handoff.yaml up --detach --force-recreate anyflip-web
+        next_stage_id="$(docker inspect rcat-anyflip-staging-anyflip-web-1 --format '{{.Id}}')"
+        test "$stage_id" != "$next_stage_id"
+        python3 scripts/ci-anyflip-handoff.py "$next_stage_id"

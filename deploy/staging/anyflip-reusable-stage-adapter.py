@@ -1192,7 +1192,7 @@ def _rc_number(entry):
     return int(version[1])
 
 
-def _accepted_baseline():
+def _accepted_baseline(*, handoff_lineage=None):
     """Follow protected, independently reported results only. Never infer success from a slot."""
     entry, slot = ANCHOR, ANCHOR_SLOT
     seen, reports = {entry["source_commit"]}, set()
@@ -1253,6 +1253,9 @@ def _accepted_baseline():
                          and pair == {"schema_version": 1, "kind": "rcat.anyflip.stage.rotation_inputs",
                                       "application": APP, "environment": "staging", "from": entry, "to": after}
                          and _digest(pair) == reservation["rotation_inputs_sha256"] == gen["rotation_inputs_sha256"])
+        if handoff_lineage is not None:
+            _bounded_require(type(handoff_lineage) is list and len(handoff_lineage) < 32)
+            handoff_lineage.append({"from": entry, "to": after, "candidate": candidate, "recovery": recovery})
         reports.add(ack["comment_id"])
         seen.add(source)
         entry = after
