@@ -129,7 +129,9 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
+        stage_context=""
         cleanup() {
+          if [[ -n "$stage_context" ]]; then rm -rf -- "$stage_context"; fi
           docker compose -f compose.web.yaml logs --tail=80 || true
           # The Actions runner is ephemeral; this deliberately deletes only CI volumes.
           docker compose -f deploy/staging/compose.handoff.yaml down -v --remove-orphans || true
@@ -190,9 +192,15 @@ jobs:
 
         # Exercise the exact optional Stage profile with a synthetic CI-only
         # reservation. No real host, signer, Stage App or credentials.
-        image_id="$(docker inspect "$(docker compose -f compose.web.yaml ps -q anyflip-web)" --format '{{.Image}}')"
-        export RCAT_STAGE_IMAGE=rcat-anyflip-staging:sha-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-        docker tag "$image_id" "$RCAT_STAGE_IMAGE"
+        stage_context="$(mktemp -d)"
+        stage_source="$(git rev-parse HEAD)"
+        git archive "$stage_source" | tar -x -C "$stage_context"
+        export RCAT_STAGE_IMAGE="rcat-anyflip-staging:sha-${stage_source}"
+        docker build --platform linux/amd64 -f "$stage_context/Dockerfile.svelte" \
+          --build-arg "SOURCE_COMMIT=$stage_source" -t "$RCAT_STAGE_IMAGE" "$stage_context"
+        test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$RCAT_STAGE_IMAGE")" = "$stage_source"
+        test "$(docker image inspect --format '{{index .Config.Labels "th.ac.rcat.anyflip.frontend"}}' "$RCAT_STAGE_IMAGE")" = svelte-only
+        test "$(docker image inspect --format '{{.Architecture}}' "$RCAT_STAGE_IMAGE")" = amd64
         sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /etc/rcat-staging
         ( umask 077; printf '%s\n' "ANYFLIP_WEB_TOKEN=$ANYFLIP_WEB_TOKEN" > /etc/rcat-staging/anyflip.env )
         docker compose -f deploy/staging/compose.handoff.yaml up --detach
