@@ -89,6 +89,7 @@ export class WorkspaceModel {
   selectJob(id:string):void {
     if(!isJobId(id)){this.jobError="รหัสงานไม่ถูกต้อง";return;}
     this.stopPolling();
+    this.downloading=false;
     this.selectedId=id;
     this.selectedJob=null;
     this.failures=0;
