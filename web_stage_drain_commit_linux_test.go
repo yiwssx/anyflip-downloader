@@ -1,0 +1,102 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestStageDrainCommitEmptySealsAgainstConcurrentAdmissionAndRelease(t *testing.T) {
+	b := fixtureStageDrain(t, 5*time.Second)
+	ctx := context.Background()
+	req := stageDrainRequest{"acquire", b.binding}
+	if b.operation(ctx, req) != "drained" {
+		t.Fatal("acquire refused")
+	}
+	lease := b.lease
+	var callbacks atomic.Int32
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	first := make(chan bool, 1)
+	go func() {
+		first <- b.commitEmpty(ctx, b.binding, lease, func() {
+			callbacks.Add(1)
+			close(started)
+			<-finish
+		})
+	}()
+	select {
+	case <-started:
+	case <-time.After(2*time.Second):
+		t.Fatal("commit did not invoke lifecycle callback")
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		req.Operation = "release"
+		if got := b.operation(ctx, req); got != "refused" {
+			t.Errorf("release after commit: %s", got)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, status, err := b.web.enqueueWebJobs([]webJobSpec{{URL: "https://anyflip.com/qrfai/tfvn"}})
+		if status != http.StatusServiceUnavailable || err != errWebShuttingDown {
+			t.Errorf("admission reopened during handoff: %d %v", status, err)
+		}
+	}()
+	if b.commitEmpty(ctx, b.binding, lease, func() { callbacks.Add(1) }) {
+		t.Error("second commit succeeded")
+	}
+	wg.Wait()
+	close(finish)
+	if !<-first || callbacks.Load() != 1 || b.web.beginWebJobDrain() != nil {
+		t.Fatal("shutdown commit was not permanent and one-shot")
+	}
+}
+
+func TestStageDrainCommitRefusesBusyWrongAndExpired(t *testing.T) {
+	b := fixtureStageDrain(t, time.Second)
+	ctx := context.Background()
+	req := stageDrainRequest{"acquire", b.binding}
+	b.web.admittedWorkers = 1
+	if b.operation(ctx, req) != "draining" {
+		t.Fatal("busy lease unavailable")
+	}
+	hold := b.lease
+	bad := b.binding
+	bad.Started = "2026-12-02T02:03:04Z"
+	var invoked bool
+	callback := func() { invoked = true }
+	if b.commitEmpty(ctx, bad, hold, callback) || b.lease != hold {
+		t.Fatal("wrong epoch changed exact lease")
+	}
+	if b.commitEmpty(ctx, b.binding, hold, callback) || b.lease != nil || invoked {
+		t.Fatal("busy commit changed into shutdown or stranded hold")
+	}
+	if next := b.web.beginWebJobDrain(); next == nil {
+		t.Fatal("busy refusal blocked reopening")
+	} else {
+		b.web.endWebJobDrain(next)
+	}
+
+	expired := fixtureStageDrain(t, 5*time.Second)
+	if expired.operation(ctx, stageDrainRequest{"acquire", expired.binding}) != "drained" {
+		t.Fatal("idle lease unavailable")
+	}
+	// Force the time check after lock acquisition, with no timer dependency.
+	held := expired.lease
+	if expired.web.commitWebJobDrain(ctx, held, time.Now().Add(-time.Millisecond)) ||
+		expired.web.beginWebJobDrain() != nil || !expired.web.endWebJobDrain(held) {
+		t.Fatal("expired check committed or modified the lease")
+	}
+	if expired.commitEmpty(ctx, expired.binding, held, callback) || invoked {
+		t.Fatal("stale hold invoked shutdown")
+	}
+}

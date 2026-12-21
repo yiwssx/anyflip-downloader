@@ -220,3 +220,36 @@ func readStageDrainRequest(src io.Reader) (stageDrainRequest, bool) {
 	}
 	return req, true
 }
+
+// commitEmpty is an internal proof-of-concept handoff, not a socket operation.
+// The future caller must first authorize the exact runtime and successor and
+// provide the original hold and normal in-process lifecycle cancellation.
+// The runner must still read back the actual stopped epoch independently.
+func (b *stageDrainBridge) commitEmpty(ctx context.Context, binding stageDrainBinding,
+	hold *webJobDrain, shutdown context.CancelFunc) bool {
+	if !binding.valid() || binding != b.binding || hold == nil || shutdown == nil || b.web == nil {
+		return false
+	}
+	ctx, cancel := context.WithDeadline(ctx, b.expires)
+	defer cancel()
+	now := time.Now()
+	verified := now.Before(b.expires) && b.expires.Sub(now) <= stageDrainMaxHold &&
+		ctx.Err() == nil && b.verify != nil && b.verify(ctx, binding)
+
+	b.mu.Lock()
+	if b.lease != hold {
+		b.mu.Unlock() // A stale caller cannot release or commit another hold.
+		return false
+	}
+	if !verified || !b.web.commitWebJobDrain(ctx, hold, b.expires) {
+		b.releaseLocked()
+		b.mu.Unlock()
+		return false
+	}
+	b.lease = nil
+	b.mu.Unlock()
+	// Once stopping is set, no release, timer, or racing new job can reopen
+	// admission, even if delivery of the existing shutdown signal is delayed.
+	shutdown()
+	return true
+}
