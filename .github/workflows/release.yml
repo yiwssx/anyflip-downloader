@@ -5,7 +5,27 @@ name: Release candidate (signed provenance, no public release)
 on:
   push:
     branches: [main]
-    paths: ['frontend/src/app.css']
+    paths:
+      - 'frontend/src/**'
+      - 'web/app.js'
+      - 'web/favicon.svg'
+      - 'web/index.html'
+      - 'web/logo.svg'
+      - 'web/readability.css'
+      - 'web/style.css'
+      - 'web/tokens.css'
+      - 'web/workspace.js'
+      - 'anyflip.go'
+      - 'configjs.go'
+      - 'image_download.go'
+      - 'image_quality.go'
+      - 'job.go'
+      - 'pdf_exif.go'
+      - 'pdf_output.go'
+      - 'resume.go'
+      - 'web_error.go'
+      - 'webp_color.go'
+      - 'workspace.go'
   workflow_dispatch:
     inputs:
       version:
@@ -22,7 +42,9 @@ permissions:
 
 jobs:
   candidate:
-    name: Validate, attest and package candidate
+    name: Build and smoke-test candidate
+    outputs:
+      handoff-digest: ${{ steps.handoff.outputs.digest }}
     # Automatic publication is separately enrolled, owner-only and bounded.
     if: >-
       github.ref == 'refs/heads/main' &&
@@ -31,11 +53,10 @@ jobs:
       github.actor == 'yiwssx' && github.triggering_actor == 'yiwssx' &&
       github.run_attempt == '1' && github.event.forced == false &&
       github.event.deleted == false && vars.RCAT_ANYFLIP_PILOT_ENABLED == 'true' &&
-      (github.event.before == vars.RCAT_ANYFLIP_PILOT_BASE || startsWith(vars.RCAT_ANYFLIP_PILOT_BASE, 'reviewed-main:'))))
+      (github.event.before == vars.RCAT_ANYFLIP_PILOT_BASE || startsWith(vars.RCAT_ANYFLIP_PILOT_BASE, 'reviewed-main:') ||
+      startsWith(vars.RCAT_ANYFLIP_PILOT_BASE, 'reviewed-product:'))))
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -95,27 +116,6 @@ jobs:
           ( cd dist && sha256sum anyflip-downloader_* > SHA256SUMS )
           cp docs/RELEASE_CHECKLIST.md dist/
           cp CHANGELOG.md dist/
-      - name: Attest the four built CLI binaries (no public Release or registry push)
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: dist/anyflip-downloader_*
-      - name: Verify exact candidate checksums and source-bound attestations
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          files=(dist/anyflip-downloader_*)
-          [[ "${#files[@]}" -eq 4 ]] || { echo "Expected four release components" >&2; exit 1; }
-          ( cd dist && sha256sum -c SHA256SUMS )
-          for binary in "${files[@]}"; do
-            gh attestation verify "$binary" \
-              --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-              --source-ref refs/heads/main \
-              --source-digest "$GITHUB_SHA" >/dev/null
-          done
       # Sign exact Docker archive BYTES, not an image label or
       # a host-local tag. The Stage Web runtime now follows Dockerfile.svelte;
       # the four plain CLI distributions above remain unchanged.
@@ -190,6 +190,95 @@ jobs:
           ( cd dist/staging && sha256sum "${archive##*/}" > "${archive##*/}.sha256" )
           printf '%s\n' "$actual_id" > "$archive.image-id"
           printf '%s\n' "$GITHUB_SHA" > "$archive.source-sha"
+      - name: Record exact transport digest separately from the artifact
+        id: handoff
+        env:
+          CANDIDATE_VERSION: ${{ github.event_name == 'push' && steps.approved.outputs.version || inputs.version }}
+        run: |
+          set -eu
+          digest="$(python3 -I -B scripts/check-anyflip-release-handoff.py dist . "$CANDIDATE_VERSION" "$GITHUB_SHA")"
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Upload immutable same-run signing transport
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: anyflip-signing-input-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  attest:
+    # Kept stable for the Native consumer. Never run candidate code in this job.
+    name: Validate, attest and package candidate
+    needs: candidate
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check separately enrolled exact Staging source
+        id: approved
+        if: github.event_name == 'push'
+        env:
+          PILOT_BASE: ${{ vars.RCAT_ANYFLIP_PILOT_BASE }}
+          PILOT_REVIEWED_SOURCE: ${{ vars.RCAT_ANYFLIP_PILOT_EXACT_SOURCE }}
+          PILOT_REVIEWED_PR_HEAD: ${{ vars.RCAT_ANYFLIP_PILOT_PR_HEAD }}
+          PILOT_REVIEWED_PR_TREE: ${{ vars.RCAT_ANYFLIP_PILOT_PR_TREE }}
+          PILOT_ISSUED_AT: ${{ vars.RCAT_ANYFLIP_PILOT_ISSUED_AT }}
+          PILOT_EXPIRES_AT: ${{ vars.RCAT_ANYFLIP_PILOT_EXPIRES_AT }}
+          CANDIDATE_VERSION: ${{ vars.RCAT_ANYFLIP_PILOT_VERSION }}
+        run: python3 scripts/anyflip-pilot-publisher.py
+      - name: Validate version format
+        env:
+          CANDIDATE_VERSION: ${{ github.event_name == 'push' && steps.approved.outputs.version || inputs.version }}
+        shell: bash
+        run: |
+          [[ "$CANDIDATE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || {
+            echo "Version must be vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N" >&2
+            exit 1
+          }
+      - name: Require fresh signing workspace
+        run: test ! -e dist && test ! -L dist
+      - name: Download only the immutable transport from this workflow run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: anyflip-signing-input-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist
+      - name: Check signed input bytes before invoking the attestation action
+        env:
+          HANDOFF_DIGEST: ${{ needs.candidate.outputs.handoff-digest }}
+          CANDIDATE_VERSION: ${{ github.event_name == 'push' && steps.approved.outputs.version || inputs.version }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          actual="$(python3 -I -B scripts/check-anyflip-release-handoff.py dist . "$CANDIDATE_VERSION" "$GITHUB_SHA")"
+          test "$actual" = "$HANDOFF_DIGEST"
+      - name: Attest the four built CLI binaries (no public Release or registry push)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/anyflip-downloader_*
+      - name: Verify exact candidate checksums and source-bound attestations
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/anyflip-downloader_*)
+          [[ "${#files[@]}" -eq 4 ]] || { echo "Expected four release components" >&2; exit 1; }
+          ( cd dist && sha256sum -c SHA256SUMS )
+          for binary in "${files[@]}"; do
+            gh attestation verify "$binary" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref refs/heads/main \
+              --source-digest "$GITHUB_SHA" >/dev/null
+          done
       - name: Attest the immutable Staging Docker image archive
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
