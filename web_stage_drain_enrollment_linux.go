@@ -136,8 +136,9 @@ func (s *stageDrainSession) servePeer(ctx context.Context, c *net.UnixConn) {
 }
 
 func (s *stageDrainSession) respond(ctx context.Context, c io.Writer, req stageDrainRequest) {
+	wasCommitted := s.committed
 	answer := s.operation(ctx, req)
-	if s.committed {
+	if s.committed && !wasCommitted {
 		// Attempt the authenticated ACK while PID 1 is still alive. Admission
 		// is already irreversibly sealed; even a failed write must exit.
 		defer s.shutdown()

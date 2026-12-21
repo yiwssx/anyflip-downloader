@@ -56,6 +56,10 @@ func TestStageNativeCommitAttemptsAckBeforeShutdownEvenOnWriteError(t *testing.T
 			if failWrite { return 0, errors.New("fixture write error") }
 			return len(p), nil
 		}), req)
+		s.respond(ctx, stageReplyFixture(func(p []byte) (int, error) {
+			if string(p) != "\"refused\"\n" { t.Fatalf("replayed commit response: %s",p) }
+			return len(p), nil
+		}), req)
 		if called != 1 { t.Fatal("shutdown callback not delivered exactly once") }
 	}
 }
