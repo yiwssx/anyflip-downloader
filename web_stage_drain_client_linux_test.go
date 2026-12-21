@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -43,7 +44,7 @@ func TestStageDrainClientBoundExchange(t *testing.T) {
 			// changing the process UID or bypassing production servePeer.
 			got, ok := readStageDrainRequest(server)
 			if ok {
-				_ = json.NewEncoder(server).Encode(bridge.operation(context.Background(), got))
+				_ = json.NewEncoder(server).Encode(bridge.handleStageDrainRequest(context.Background(), got))
 			}
 			done <- ok
 		}()
@@ -60,6 +61,9 @@ func TestStageDrainClientBoundExchange(t *testing.T) {
 	wrong.Pid++
 	run(req, wrong, "", true)
 	run(req, peer, "drained", false)
-	req.Operation = "release"
-	run(req, peer, "released", false)
+	bridge.shutdown = func() {}
+	req.Operation = "commit"
+	req.Expires = &bridge.expires
+	req.JournalDigest = "sha256:" + strings.Repeat("a", 64)
+	run(req, peer, "committed", false)
 }

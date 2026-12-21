@@ -36,6 +36,8 @@ type stageDrainBinding struct {
 type stageDrainRequest struct {
 	Operation string `json:"operation"`
 	Binding stageDrainBinding `json:"binding"`
+	JournalDigest string `json:"journal_digest,omitempty"`
+	Expires *time.Time `json:"expires,omitempty"`
 }
 
 type stageDrainBridge struct {
@@ -50,6 +52,7 @@ type stageDrainBridge struct {
 	verifyReservation func(context.Context, stageDrainReservation) bool
 	lease *webJobDrain
 	spent bool
+	shutdown context.CancelFunc
 }
 
 func (b stageDrainBinding) valid() bool {
@@ -197,7 +200,7 @@ func (b *stageDrainBridge) servePeer(ctx context.Context, c *net.UnixConn) {
 	if !ok {
 		return
 	}
-	reply := b.operation(ctx, req)
+	reply := b.handleStageDrainRequest(ctx, req)
 	if err := json.NewEncoder(c).Encode(reply); err != nil && req.Operation == "acquire" && reply != "refused" {
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -227,14 +230,14 @@ func readStageDrainRequest(src io.Reader) (stageDrainRequest, bool) {
 
 // stageDrainReservation identifies an independently verified, immutable
 // host reservation. The app holds no host journal credentials and this
-// source-only prototype does not supply the verifier or a commit opcode.
+// source-only prototype does not supply a live enrollment or startup.
 type stageDrainReservation struct {
 	Binding stageDrainBinding
 	JournalDigest string
 	Expires time.Time
 }
 
-// commitEmpty is an internal proof-of-concept handoff, not a socket operation.
+// commitEmpty is an atomic internal handoff reached only after root-peer authentication.
 // The future caller must first authorize the exact runtime and successor and
 // provide the original hold and normal in-process lifecycle cancellation.
 // The runner must still read back the actual stopped epoch independently.
@@ -269,4 +272,23 @@ func (b *stageDrainBridge) commitEmpty(ctx context.Context, reservation stageDra
 	// admission, even if delivery of the existing shutdown signal is delayed.
 	shutdown()
 	return true
+}
+
+func (b *stageDrainBridge) handleStageDrainRequest(ctx context.Context, req stageDrainRequest) string {
+	if req.Operation != "commit" {
+		if req.JournalDigest != "" || req.Expires != nil {
+			return "refused"
+		}
+		return b.operation(ctx, req)
+	}
+	if req.Expires == nil || b.shutdown == nil || b.verifyReservation == nil {
+		return "refused"
+	}
+	b.mu.Lock()
+	hold := b.lease
+	b.mu.Unlock()
+	if !b.commitEmpty(ctx, stageDrainReservation{Binding: req.Binding, JournalDigest: req.JournalDigest, Expires: *req.Expires}, hold, b.shutdown) {
+		return "refused"
+	}
+	return "committed"
 }

@@ -30,7 +30,7 @@ func fixtureStageDrain(t *testing.T, ttl time.Duration) *stageDrainBridge {
 func TestStageDrainBridgeRefusesWrongGenerationAndLostAuthority(t *testing.T) {
 	b := fixtureStageDrain(t, 5*time.Second)
 	ctx := context.Background()
-	req := stageDrainRequest{"acquire", b.binding}
+	req := stageDrainRequest{Operation: "acquire", Binding: b.binding}
 	req.Binding.Started = "2026-12-02T02:03:04Z"
 	if got := b.operation(ctx, req); got != "refused" {
 		t.Fatalf("wrong runtime generation: %s", got)
@@ -62,7 +62,7 @@ func TestStageDrainBridgeRefusesWrongGenerationAndLostAuthority(t *testing.T) {
 
 func TestStageDrainBridgeExpiresWithoutAClient(t *testing.T) {
 	b := fixtureStageDrain(t, time.Second)
-	req := stageDrainRequest{"acquire", b.binding}
+	req := stageDrainRequest{Operation: "acquire", Binding: b.binding}
 	if got := b.operation(context.Background(), req); got != "drained" {
 		t.Fatalf("initial hold: %s", got)
 	}

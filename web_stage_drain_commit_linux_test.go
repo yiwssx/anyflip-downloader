@@ -15,7 +15,7 @@ import (
 func TestStageDrainCommitEmptySealsAgainstConcurrentAdmissionAndRelease(t *testing.T) {
 	b := fixtureStageDrain(t, 5*time.Second)
 	ctx := context.Background()
-	req := stageDrainRequest{"acquire", b.binding}
+	req := stageDrainRequest{Operation: "acquire", Binding: b.binding}
 	if b.operation(ctx, req) != "drained" {
 		t.Fatal("acquire refused")
 	}
@@ -65,7 +65,7 @@ func TestStageDrainCommitEmptySealsAgainstConcurrentAdmissionAndRelease(t *testi
 func TestStageDrainCommitRefusesBusyWrongAndExpired(t *testing.T) {
 	b := fixtureStageDrain(t, time.Second)
 	ctx := context.Background()
-	req := stageDrainRequest{"acquire", b.binding}
+	req := stageDrainRequest{Operation: "acquire", Binding: b.binding}
 	b.web.admittedWorkers = 1
 	if b.operation(ctx, req) != "draining" {
 		t.Fatal("busy lease unavailable")
@@ -88,7 +88,7 @@ func TestStageDrainCommitRefusesBusyWrongAndExpired(t *testing.T) {
 	}
 
 	expired := fixtureStageDrain(t, 5*time.Second)
-	if expired.operation(ctx, stageDrainRequest{"acquire", expired.binding}) != "drained" {
+	if expired.operation(ctx, stageDrainRequest{Operation: "acquire", Binding: expired.binding}) != "drained" {
 		t.Fatal("idle lease unavailable")
 	}
 	// Force the time check after lock acquisition, with no timer dependency.
@@ -109,7 +109,7 @@ func fixtureDrainReservation(b *stageDrainBridge, binding stageDrainBinding) sta
 func TestStageDrainCommitWithoutIndependentReservationVerifierRefuses(t *testing.T) {
 	b := fixtureStageDrain(t, 5*time.Second)
 	ctx := context.Background()
-	if b.operation(ctx, stageDrainRequest{"acquire", b.binding}) != "drained" {
+	if b.operation(ctx, stageDrainRequest{Operation: "acquire", Binding: b.binding}) != "drained" {
 		t.Fatal("lease unavailable")
 	}
 	b.verifyReservation = nil
@@ -120,5 +120,33 @@ func TestStageDrainCommitWithoutIndependentReservationVerifierRefuses(t *testing
 		t.Fatal("unverified proof stranded admissions")
 	} else {
 		b.web.endWebJobDrain(live)
+	}
+}
+
+func TestStageDrainWireCommitCannotUseOrdinaryStatusAsProof(t *testing.T) {
+	b := fixtureStageDrain(t, 5*time.Second)
+	ctx := context.Background()
+	req := stageDrainRequest{Operation: "acquire", Binding: b.binding}
+	if b.handleStageDrainRequest(ctx, req) != "drained" {
+		t.Fatal("hold unavailable in fixture")
+	}
+	req.Operation = "commit"
+	req.Expires = &b.expires
+	req.JournalDigest = "sha256:" + strings.Repeat("a", 64)
+	if b.handleStageDrainRequest(ctx, req) != "refused" {
+		t.Fatal("commit allowed without enrolled lifecycle")
+	}
+	var called int
+	b.shutdown = func() { called++ }
+	b.verifyReservation = func(_ context.Context, r stageDrainReservation) bool {
+		return r.Binding == b.binding && r.Expires.Equal(b.expires) &&
+			r.JournalDigest == "sha256:" + strings.Repeat("b", 64)
+	}
+	req.JournalDigest = "sha256:" + strings.Repeat("b", 64)
+	if b.handleStageDrainRequest(ctx, req) != "committed" || called != 1 {
+		t.Fatal("exact protected commit refused")
+	}
+	if b.handleStageDrainRequest(ctx, req) != "refused" || called != 1 {
+		t.Fatal("stale wire replay invoked lifecycle")
 	}
 }

@@ -40,7 +40,12 @@ func prepareStageDrain(ctx context.Context, req stageDrainRequest) (string, erro
 func exchangeStageDrain(ctx context.Context, conn *net.UnixConn, req stageDrainRequest, expected syscall.Ucred) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	validOp := req.Operation == "acquire" || req.Operation == "status" || req.Operation == "release"
+	validOp := req.Operation == "acquire" || req.Operation == "status" || req.Operation == "release" || req.Operation == "commit"
+	if req.Operation == "commit" {
+		validOp = req.Expires != nil && validStageProofDigest(req.JournalDigest)
+	} else if req.Expires != nil || req.JournalDigest != "" {
+		validOp = false
+	}
 	actual := stageDrainPeerCred(conn)
 	if !validOp || !req.Binding.valid() || actual == nil || *actual != expected || ctx.Err() != nil {
 		return "", errStageDrainClient
@@ -62,7 +67,11 @@ func exchangeStageDrain(ctx context.Context, conn *net.UnixConn, req stageDrainR
 	}
 	switch result {
 	case "draining", "drained":
-		if req.Operation != "release" {
+		if req.Operation == "acquire" || req.Operation == "status" {
+			return result, nil
+		}
+	case "committed":
+		if req.Operation == "commit" {
 			return result, nil
 		}
 	case "released":
