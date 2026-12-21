@@ -67,6 +67,9 @@ func init() {
 }
 
 func main() {
+	if maybeStageProofWriter() {
+		return
+	}
 	flag.Parse()
 	if rbacBootstrapOwner!="" {
 		if webMode || flag.NArg()!=0 {log.Fatal("RBAC bootstrap cannot be combined with web/download")}
