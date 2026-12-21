@@ -3,6 +3,21 @@ import { parseHistory, parseJob, parseUser, requireJobId, isJobId, type AuthMode
 export class ApiFailure extends Error {
   constructor(message: string, readonly status: number | null = null, readonly authExpired = false) { super(message); this.name = "ApiFailure"; }
 }
+export const SAFE_DEFAULT_ERROR = "ทำรายการไม่สำเร็จ ลองใหม่อีกครั้ง หากยังไม่ได้ ให้แจ้งผู้ดูแลพร้อมรหัสรายการ (ถ้ามี)";
+export const INVALID_BOOK_LINK = "ลิงก์นี้ไม่ใช่ลิงก์หนังสือ AnyFlip ลองคัดลอกจากหน้าที่เปิดอ่านหนังสืออีกครั้ง";
+export function safeRequestError(err:unknown):string {
+  return err instanceof ApiFailure ? err.message : SAFE_DEFAULT_ERROR;
+}
+export function safeJobError(job:Job):string {
+  if(job.stage !== "failed")return "";
+  switch(job.errorCode){
+    case "source_access_denied":return "เปิดหนังสือจากลิงก์นี้ไม่ได้ ลองเปิดลิงก์ใน AnyFlip และตรวจว่าคุณมีสิทธิ์ดาวน์โหลด";
+    case "source_not_found":return "ไม่พบหนังสือหรือบางหน้า ลองเปิดลิงก์ใน AnyFlip อีกครั้ง";
+    case "source_rate_limited":return "AnyFlip ยังไม่พร้อมให้ดาวน์โหลด ลองใหม่อีกสักครู่";
+    case "network_error":return "เชื่อมต่อไม่ได้ ตรวจอินเทอร์เน็ตแล้วลองอีกครั้ง";
+    default:return SAFE_DEFAULT_ERROR;
+  }
+}
 type Settings = {
   mode: AuthMode;
   getToken: () => string;
@@ -26,7 +41,7 @@ export class JobsClient {
     const headers = new Headers(options.headers);
     if (this.settings.mode === "token" && path.startsWith("/api/jobs")) {
       const token = this.settings.getToken().trim();
-      if (token.length < 16) throw new ApiFailure("กรุณากรอก Access Token ที่ผู้ดูแลระบบกำหนด");
+      if (token.length < 16) throw new ApiFailure("กรุณาเข้าสู่ระบบอีกครั้ง");
       headers.set("Authorization", "Bearer " + token);
     }
     let response:Response;
@@ -39,7 +54,7 @@ export class JobsClient {
       });
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") throw err;
-      throw new ApiFailure("เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ กรุณาตรวจสอบเครือข่าย");
+      throw new ApiFailure("เชื่อมต่อไม่ได้ ตรวจอินเทอร์เน็ตแล้วลองอีกครั้ง");
     }
     if (response.ok) return response;
     if (!checkAuth && (response.status === 401 || response.status === 403)) return response;
@@ -51,11 +66,14 @@ export class JobsClient {
       throw new ApiFailure(reason,response.status,true);
     }
     if (response.status === 401 && this.settings.mode === "token") {
-      throw new ApiFailure("Access Token ไม่ถูกต้อง",401,true);
+      throw new ApiFailure("กรุณาเข้าสู่ระบบอีกครั้ง",401,true);
     }
-    if (response.status === 429) throw new ApiFailure("ขณะนี้คิวงานเต็ม กรุณาลองใหม่อีกครั้ง",429);
-    const message=(await response.text()).trim().slice(0,500);
-    throw new ApiFailure(message || "เกิดข้อผิดพลาด (HTTP "+response.status+")",response.status);
+    if (response.status === 429) throw new ApiFailure("มีคนดาวน์โหลดพร้อมกันมาก กรุณาลองใหม่อีกสักครู่",429);
+    if (response.status === 400 && options.method === "POST" &&
+        (path === "/api/jobs" || path === "/api/jobs/batch")) {
+      throw new ApiFailure(INVALID_BOOK_LINK,400);
+    }
+    throw new ApiFailure(SAFE_DEFAULT_ERROR,response.status);
   }
 
   async getSession():Promise<SessionUser|null> {

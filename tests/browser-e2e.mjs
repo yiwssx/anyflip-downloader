@@ -40,6 +40,7 @@ async function withPage(contextOptions, run, allowConsoleError = () => false) {
     if (engine === 'firefox') delete options.isMobile;
     const context = await browser.newContext(options);
     const page = await context.newPage();
+    await page.addInitScript(value=>sessionStorage.setItem('anyflip-access-token',value),token);
     await page.addInitScript(() => {
       window.__cspViolations = [];
       document.addEventListener('securitypolicyviolation', event => {
@@ -112,7 +113,6 @@ test('desktop: CSP, create, progress and image-based PDF download', { timeout: 4
     assert.ok(await page.locator('#historyFilter').isVisible());
     assert.ok(await page.locator('#statTotal').isVisible());
     assert.ok(await page.locator('img.brand-logo').isVisible());
-    await page.locator('#token').fill(token);
     await page.locator('#bookURL').fill('https://anyflip.com/demo/authorized');
     await page.locator('#bestQuality').check();
     await page.locator('#startButton').click();
@@ -186,7 +186,6 @@ test('mobile: batch jobs, cancellation, history and retry', { timeout: 45_000 },
     await page.goto(baseURL + '/', { waitUntil: 'networkidle' });
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);
     assert.equal(overflow, false, 'Mobile UI has horizontal overflow');
-    await page.locator('#token').fill(token);
     await page.locator('#batchURLs').fill(
       'https://anyflip.com/demo/authorized-a\nhttps://anyflip.com/demo/authorized-b',
     );
@@ -336,11 +335,10 @@ test('single-flight status polling: slow responses never overlap', { timeout: 25
       return respond(route, 200, {});
     });
     await page.goto(baseURL+'/', { waitUntil:'networkidle' });
-    await page.locator('#token').fill(token);
     await page.locator('#bookURL').fill('https://anyflip.com/demo/authorized');
     await page.locator('#startButton').click();
     await page.waitForFunction(
-      () => document.querySelector('#jobState')?.textContent === 'สำเร็จ',
+      () => document.querySelector('#jobState')?.textContent === 'พร้อมดาวน์โหลด PDF',
       null, { timeout: 12000 }
     );
     assert.ok(requests >= 2, 'test must observe more than one status check');
@@ -394,10 +392,9 @@ test('transient 503 status recovers using bounded polling retries', {timeout:220
       return respond(route,200,{});
     });
     await page.goto(baseURL+'/',{waitUntil:'networkidle'});
-    await page.locator('#token').fill(token);
     await page.locator('#bookURL').fill('https://anyflip.com/demo/authorized');
     await page.locator('#startButton').click();
-    await page.waitForFunction(()=>document.querySelector('#jobState')?.textContent==='สำเร็จ',null,{timeout:13000});
+    await page.waitForFunction(()=>document.querySelector('#jobState')?.textContent==='พร้อมดาวน์โหลด PDF',null,{timeout:13000});
     assert.equal(polls,2,'503 should retry exactly once before completion');
     assert.equal(await page.locator('#percent').textContent(),'100%');
   }, entry => {
@@ -429,14 +426,13 @@ test('malformed status payload is contained and recovers on subsequent poll', {t
       return respond(route,200,{});
     });
     await page.goto(baseURL+'/',{waitUntil:'networkidle'});
-    await page.locator('#token').fill(token);
     await page.locator('#bookURL').fill('https://anyflip.com/demo/authorized');
     await page.locator('#startButton').click();
     await page.waitForFunction(
       ()=>document.querySelector('#jobError')?.textContent?.length>0,
       null,{timeout:6000});
     await page.waitForFunction(
-      ()=>document.querySelector('#jobState')?.textContent==='สำเร็จ',
+      ()=>document.querySelector('#jobState')?.textContent==='พร้อมดาวน์โหลด PDF',
       null,{timeout:12000});
     assert.equal(statusRequests,2,'malformed response must be retried once, without overlapping polls');
     assert.equal(await page.locator('#percent').textContent(),'100%');
@@ -461,10 +457,9 @@ test('transient HTTP 429 status backs off then recovers', {timeout:22000}, async
       return respond(route,200,{});
     });
     await page.goto(baseURL+'/',{waitUntil:'networkidle'});
-    await page.locator('#token').fill(token);
     await page.locator('#bookURL').fill('https://anyflip.com/demo/authorized');
     await page.locator('#startButton').click();
-    await page.waitForFunction(()=>document.querySelector('#jobState')?.textContent==='สำเร็จ',
+    await page.waitForFunction(()=>document.querySelector('#jobState')?.textContent==='พร้อมดาวน์โหลด PDF',
       null,{timeout:12000});
     assert.equal(polls,2,'429 must cause bounded retry, not terminal failure');
     assert.equal(await page.locator('#percent').textContent(),'100%');
@@ -472,7 +467,7 @@ test('transient HTTP 429 status backs off then recovers', {timeout:22000}, async
     entry.location().url.includes('/api/jobs/'+id));
 });
 
-test('legacy token 401 stops polling and permits credential correction', {timeout:17000},async()=>{
+test('legacy machine authentication refusal stops polling without exposing credentials', {timeout:17000},async()=>{
   const id='7'.repeat(32);
   await withPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true},async page=>{
     let polls=0;
@@ -489,10 +484,9 @@ test('legacy token 401 stops polling and permits credential correction', {timeou
       return respond(route,200,{});
     });
     await page.goto(baseURL+'/',{waitUntil:'networkidle'});
-    await page.locator('#token').fill(token);
     await page.locator('#bookURL').fill('https://anyflip.com/demo/authorized');
     await page.locator('#startButton').click();
-    await page.waitForFunction(()=>document.querySelector('#jobError')?.textContent?.includes('Access Token'),
+    await page.waitForFunction(()=>document.querySelector('#jobError')?.textContent?.includes('กรุณาเข้าสู่ระบบอีกครั้ง'),
       null,{timeout:6000});
     assert.equal(await page.locator('#startButton').isEnabled(),true);
     assert.equal(await page.locator('#cancelButton').isVisible(),false);
@@ -528,14 +522,13 @@ test('superseded job request cannot overwrite later selected job', {timeout:1800
       return respond(route,200,{});
     });
     await page.goto(baseURL+'/',{waitUntil:'networkidle'});
-    await page.locator('#token').fill(token);
     await page.locator('#refreshHistory').click();
     await page.locator('.historyRow').first().waitFor();
     await page.locator('.historyRow').first().getByRole('button').click();
     await page.locator('.historyRow').last().getByRole('button').click();
     await page.waitForFunction(id=>document.querySelector('#jobReference')?.textContent?.includes(id),
       second,{timeout:6000});
-    await page.waitForFunction(()=>document.querySelector('#jobState')?.textContent==='สำเร็จ',
+    await page.waitForFunction(()=>document.querySelector('#jobState')?.textContent==='พร้อมดาวน์โหลด PDF',
       null,{timeout:6000});
     await page.waitForTimeout(1500);
     assert.ok(oldRequests>=1,'must exercise superseded status request');

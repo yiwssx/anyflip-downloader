@@ -1,4 +1,4 @@
-import { JobsClient, ApiFailure } from "../api/client";
+import { JobsClient, ApiFailure, safeJobError, safeRequestError } from "../api/client";
 import {
   ACTIVE_STAGES, TERMINAL_STAGES,
   isJobId, type Job, type CreateJobInput, type BatchJobInput,
@@ -109,7 +109,7 @@ export class WorkspaceModel {
       const job=await this.api.getJob(id,ctrl.signal);
       if(version!==this.generation || id!==this.selectedId)return;
       this.selectedJob=job;
-      this.jobError=job.error ? job.error+(job.errorCode?" (รหัส: "+job.errorCode+")":""):"";
+      this.jobError=safeJobError(job);
       this.failures=0;
       if(TERMINAL_STAGES.includes(job.stage)){
         this.stopPolling();
@@ -123,7 +123,7 @@ export class WorkspaceModel {
       } else {
         this.failures++;
         this.jobError=err instanceof Error && err.name==="AbortError"
-          ?"การเชื่อมต่อหมดเวลา ระบบจะลองตรวจสถานะอีกครั้ง"
+          ?"กำลังตรวจความคืบหน้าอีกครั้ง ไม่ต้องเริ่มดาวน์โหลดซ้ำ"
           :this.describeError(err);
         shouldContinue=true;
       }
@@ -226,6 +226,6 @@ export class WorkspaceModel {
   }
 
   private describeError(err:unknown):string {
-    return err instanceof Error ? err.message : "เกิดข้อผิดพลาดที่ไม่ทราบสาเหตุ";
+    return safeRequestError(err);
   }
 }

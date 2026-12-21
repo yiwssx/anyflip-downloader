@@ -52,7 +52,7 @@ try{
     if(candidate.mode==="token"){
       await page.getByRole("navigation",{name:"เมนูหลักสำหรับมือถือ"})
         .getByRole("button",{name:"ดาวน์โหลด"}).click();
-      assert.equal(await page.locator("#token").isVisible(),true);
+      assert.equal(await page.locator('#token,input[type="password"]').count(),0);
       const unauthorized=await context.request.get(candidate.base+"/api/jobs");
       assert.equal(unauthorized.status(),401,"Svelte UI must never bypass Go API authorization");
       await page.getByRole("button",{name:"เปลี่ยนเป็นธีมมืด"}).click();
@@ -63,6 +63,7 @@ try{
       const unauth=await context.request.get(candidate.base+"/auth/me");
       assert.equal(unauth.status(),401);
     }
+    assert.doesNotMatch(await page.locator("body").innerText(),/Access Token|\bLAN\b|Session/i);
     assert.deepEqual(remote,[],`Remote asset request from ${candidate.mode}`);
     assert.deepEqual(errors,[],`Runtime or CSP error in ${candidate.mode}`);
     await page.screenshot({path:path.join(artifactDir,`sui04-go-embed-${candidate.mode}.png`),fullPage:true});
