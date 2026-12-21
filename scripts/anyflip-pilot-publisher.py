@@ -158,7 +158,7 @@ def reviewed_web_bridge(git, anchor):
     need(git("rev-list", "--parents", "-n", "1", anchor).split() ==
          [anchor.encode(), REVIEWED_WEB_PARENT.encode()])
     edits = git("diff-tree", "--no-commit-id", "--raw", "-r", "-z",
-                "--no-renames", "--no-abbrev", REVIEWED_WEB_PARENT, anchor, "--").split(b"\\0")
+                "--no-renames", "--no-abbrev", REVIEWED_WEB_PARENT, anchor, "--").split(bytes(1))
     need(set(regular_edits(edits)) == REVIEWED_WEB_BRIDGE_EDITS)
 
 
