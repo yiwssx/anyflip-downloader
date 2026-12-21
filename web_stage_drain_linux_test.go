@@ -101,3 +101,13 @@ func TestStageDrainPeerUsesKernelUID(t *testing.T) {
 		t.Fatal("peer authentication differed from actual kernel UID")
 	}
 }
+
+func TestStageDrainRequestRejectsOversizeAfterCompleteObject(t *testing.T) {
+	const object = `{"operation":"status"}`
+	if _, ok := readStageDrainRequest(strings.NewReader(object + strings.Repeat(" ", 1024-len(object)))); !ok {
+		t.Fatal("valid request at size cap refused")
+	}
+	if _, ok := readStageDrainRequest(strings.NewReader(object + strings.Repeat(" ", 1024-len(object)) + "x")); ok {
+		t.Fatal("oversize suffix hidden by synthetic EOF")
+	}
+}

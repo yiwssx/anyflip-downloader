@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -25,15 +26,15 @@ var stageDrainHex = regexp.MustCompile(`^[0-9a-f]+$`)
 // authorize stop, or enable a listener in any application entry point.
 type stageDrainBinding struct {
 	Container string `json:"container"`
-	Image     string `json:"image"`
-	Started   string `json:"started"`
+	Image string `json:"image"`
+	Started string `json:"started"`
 	Successor string `json:"successor"`
-	Receipt   string `json:"receipt"`
+	Receipt string `json:"receipt"`
 }
 
 type stageDrainRequest struct {
 	Operation string `json:"operation"`
-	Binding   stageDrainBinding `json:"binding"`
+	Binding stageDrainBinding `json:"binding"`
 }
 
 type stageDrainBridge struct {
@@ -131,6 +132,11 @@ func (b *stageDrainBridge) serve(ctx context.Context) error {
 		!b.binding.valid() || !time.Now().Before(b.expires) || time.Until(b.expires) > stageDrainMaxHold {
 		return os.ErrPermission
 	}
+	ctx, cancel := context.WithDeadline(ctx, b.expires)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.Mkdir(stageDrainDir, 0750); err != nil {
 		return err // Never reuse, unlink, or listen in a preexisting directory.
 	}
@@ -175,12 +181,8 @@ func (b *stageDrainBridge) servePeer(ctx context.Context, c *net.UnixConn) {
 	if err := c.SetDeadline(deadline); err != nil {
 		return
 	}
-	d := json.NewDecoder(io.LimitReader(c, 1024))
-	d.DisallowUnknownFields()
-	var req stageDrainRequest
-	var extra any
-	// The reviewed client must half-close its write side; exactly one object.
-	if d.Decode(&req) != nil || d.Decode(&extra) != io.EOF {
+	req, ok := readStageDrainRequest(c)
+	if !ok {
 		return
 	}
 	reply := b.operation(ctx, req)
@@ -191,4 +193,22 @@ func (b *stageDrainBridge) servePeer(ctx context.Context, c *net.UnixConn) {
 			b.releaseLocked()
 		}
 	}
+}
+
+func readStageDrainRequest(src io.Reader) (stageDrainRequest, bool) {
+	const limit = 1024
+	var req stageDrainRequest
+	// A synthetic EOF exactly at the size cap must not conceal a suffix.
+	// The peer must half-close its write side after the one JSON object.
+	data, err := io.ReadAll(io.LimitReader(src, limit+1))
+	if err != nil || len(data) > limit {
+		return req, false
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	var extra any
+	if d.Decode(&req) != nil || d.Decode(&extra) != io.EOF {
+		return stageDrainRequest{}, false
+	}
+	return req, true
 }
