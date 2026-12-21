@@ -24,6 +24,7 @@ REPO = "yiwssx/anyflip-downloader"
 SLOT = Path("/etc/rcat-staging/anyflip-rotation")
 RECOVERY = Path("/var/lib/rcat-staging-snapshots/anyflip-rotation")
 COMPOSE_DIGEST = "sha256:18d634be291336c5c077fe55ffdab0fb67b9378e524e21deaf8a60345be31aff"
+HANDOFF_COMPOSE_DIGEST = "sha256:dac92e9ab2ae7858829a479b832435a7e0fc3b958a6c270cb15bd64c2eea7fd9"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 NETWORK = "rcat-anyflip-staging_stage_private"
@@ -275,6 +276,23 @@ def _docker(fixed, args, *, image=None):
                               text=True, timeout=90, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         raise RotationRefused("isolated Stage Docker command failed") from None
+
+
+def _bounded_enable_handoff_compose(fixed, *, digest):
+    """Select only the exact reviewed variant in a fresh native module.
+
+    The Control runner validates the root-owned exact selector and live signed
+    authority before calling this. Its default and every other caller stay on
+    the original profile.
+    """
+    if digest != HANDOFF_COMPOSE_DIGEST:
+        raise RotationRefused("different running handoff Compose")
+    _protected_file(fixed.COMPOSE, 0o644)
+    with fixed.COMPOSE.open("rb") as stream:
+        if "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise RotationRefused("reviewed running handoff Compose not installed")
+    global COMPOSE_DIGEST
+    COMPOSE_DIGEST = digest
 
 
 def _host(fixed):
@@ -1639,6 +1657,8 @@ def _bounded_execute_locked(helpers, report, recheck, *, recovery=None):
     # Load the reviewed native modules into a private module instance; its
     # derived fixed paths never alter the manual caller's module or globals.
     a = _load(CODE / "deploy/staging/anyflip-reusable-stage-adapter.py", "bounded_rotation_generation")
+    if COMPOSE_DIGEST == HANDOFF_COMPOSE_DIGEST:
+        a._bounded_enable_handoff_compose(fixed, digest=HANDOFF_COMPOSE_DIGEST)
     checkpoint = _load(CODE / "deploy/staging/anyflip-stopped-rotation-checkpoint.py", "bounded_checkpoint")
     importer = _load(CODE / "deploy/staging/anyflip-protected-import-preparation.py", "bounded_import")
     a.SLOT, a.RECOVERY = Path(gen["slot"]), Path(gen["recovery"])

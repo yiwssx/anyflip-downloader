@@ -132,6 +132,7 @@ jobs:
         cleanup() {
           docker compose -f compose.web.yaml logs --tail=80 || true
           # The Actions runner is ephemeral; this deliberately deletes only CI volumes.
+          docker compose -f deploy/staging/compose.handoff.yaml down -v --remove-orphans || true
           docker compose -f compose.web.yaml down -v --remove-orphans || true
         }
         trap cleanup EXIT
@@ -185,3 +186,15 @@ jobs:
         docker compose -f compose.web.yaml restart anyflip-web
         check_ready
         BASE_URL=http://127.0.0.1:8094 sh scripts/verify-web-deployment.sh
+
+
+        # Exercise the exact optional Stage profile with a synthetic CI-only
+        # reservation. No real host, signer, Stage App or credentials.
+        image_id="$(docker inspect "$(docker compose -f compose.web.yaml ps -q anyflip-web)" --format '{{.Image}}')"
+        export RCAT_STAGE_IMAGE=rcat-anyflip-staging:sha-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        docker tag "$image_id" "$RCAT_STAGE_IMAGE"
+        sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /etc/rcat-staging
+        ( umask 077; printf '%s\n' "ANYFLIP_WEB_TOKEN=$ANYFLIP_WEB_TOKEN" > /etc/rcat-staging/anyflip.env )
+        docker compose -f deploy/staging/compose.handoff.yaml up --detach
+        stage_id="$(docker inspect rcat-anyflip-staging-anyflip-web-1 --format '{{.Id}}')"
+        python3 scripts/ci-anyflip-handoff.py "$stage_id"
