@@ -99,6 +99,11 @@ func serveWebUntilContext(ctx context.Context, addr string, web *webServer) erro
 func serveWebUntilSignal(addr string, web *webServer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx, shutdown := context.WithCancel(ctx)
+	defer shutdown()
+	if err := startStageDrainIfOptIn(ctx, shutdown, addr, web); err != nil {
+		return err
+	}
 	log.Printf("Web GUI listening at %s (token authentication required)", addr)
 	return serveWebUntilContext(ctx, addr, web)
 }

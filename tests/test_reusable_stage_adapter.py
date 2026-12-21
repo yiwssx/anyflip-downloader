@@ -1442,3 +1442,24 @@ class SecureScratchDiagnosticTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExactHandoffComposeProfileTests(unittest.TestCase):
+    def test_profile_is_only_exact_opt_in_and_no_default_edit(self):
+        directory = SCRIPT.parent
+        original = (directory/"compose.yaml").read_bytes()
+        alternate = (directory/"compose.handoff.yaml").read_bytes()
+        self.assertEqual("sha256:"+adapter.hashlib.sha256(original).hexdigest(),adapter.COMPOSE_DIGEST)
+        self.assertEqual("sha256:"+adapter.hashlib.sha256(alternate).hexdigest(),adapter.HANDOFF_COMPOSE_DIGEST)
+        self.assertEqual(alternate,original.replace(b"      ANYFLIP_AUTH_MODE: token\n",
+            b"      ANYFLIP_AUTH_MODE: token\n      ANYFLIP_STAGE_HANDOFF: \"hda08-v1\"\n",1))
+        with tempfile.TemporaryDirectory() as d, patch.object(adapter,"_protected_file"), \
+                 patch.object(adapter,"COMPOSE_DIGEST",adapter.COMPOSE_DIGEST):
+            path=Path(d)/"compose.yaml"
+            fixed=types.SimpleNamespace(COMPOSE=path)
+            path.write_bytes(original)
+            with self.assertRaises(adapter.RotationRefused):
+                adapter._bounded_enable_handoff_compose(fixed,digest=adapter.HANDOFF_COMPOSE_DIGEST)
+            path.write_bytes(alternate)
+            adapter._bounded_enable_handoff_compose(fixed,digest=adapter.HANDOFF_COMPOSE_DIGEST)
+            self.assertEqual(adapter.COMPOSE_DIGEST,adapter.HANDOFF_COMPOSE_DIGEST)

@@ -55,6 +55,8 @@ type webServer struct {
 	history  []archivedWebJob
 	jobsWG   sync.WaitGroup
 	stopping bool
+	jobDrain *webJobDrain
+	admittedWorkers int // includes queued work and worker cleanup; guarded by mu
 	root     string
 	token    string
 	google   *googleAuth // nil for backward-compatible token-only mode
