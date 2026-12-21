@@ -404,3 +404,27 @@ class ReviewedProductTests(unittest.TestCase):
                     self.assertFalse(output_file.exists())
             finally:
                 os.chdir(cwd)
+
+
+class ReviewedWebEdgeTests(unittest.TestCase):
+    def setUp(self):
+        self.rows = []
+        for path, (old, new) in guard.REVIEWED_WEB_EDGE.items():
+            self.rows += [f":100644 100644 {old} {new} M".encode(), path.encode()]
+        self.rows += [b""]
+
+    def test_exact_reviewed_web_bytes(self):
+        self.assertEqual(len(guard.REVIEWED_WEB_EDGE), 18)
+        guard.reviewed_web_delta(self.rows)
+
+    def test_missing_extra_or_privileged_edits_are_refused(self):
+        extra = [b":100644 100644 " + b"a"*40 + b" " + b"b"*40 + b" M",
+                 b"deploy/staging/anyflip-reusable-stage-adapter.py"]
+        changed = self.rows.copy()
+        changed[0] = changed[0][:-42] + b"a"*40 + b" M"
+        symlink = self.rows.copy()
+        symlink[0] = symlink[0].replace(b" 100644 ", b" 120000 ")
+        for rows in [self.rows[2:], self.rows[:-1] + extra + [b""], changed, symlink,
+                     self.rows[:-1] + self.rows[:2] + [b""]]:
+            with self.subTest(rows=rows[:2]), self.assertRaises(ValueError):
+                guard.reviewed_web_delta(rows)

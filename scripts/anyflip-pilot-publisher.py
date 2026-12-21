@@ -107,6 +107,59 @@ def product_delta(rows):
 
 
 
+# Only this owner-reviewed Web change may bootstrap the handoff-capable lane.
+# The entire edge is pinned, including test changes; paths are not an allowlist.
+REVIEWED_WEB_PR = 168
+REVIEWED_WEB_PARENT = "51081dc08d9a7d86bf3c6a893dfe7b4f95efa10d"
+REVIEWED_WEB_BRIDGE_EDITS = {b"scripts/anyflip-pilot-publisher.py",
+                             b"tests/test_anyflip_pilot_publisher.py"}
+REVIEWED_WEB_EDGE = {
+    "frontend/src/App.svelte": ("2ba5b44d1f1496aae0bc96ceafcc645d6ed834d3", "055a3ca10bd4168c6f9557f1de2b60493b9a1b28"),
+    "frontend/src/FunctionalApp.svelte": ("8165acbddb55653e4229857f6fe5e8b27cb49a3a", "170ea3ebd9cf96b0088e4f24f26b60031f718a08"),
+    "frontend/src/lib/admin/AdminPanel.svelte": ("5c195c2c3602f84c3feddf69857a8715c12ea643", "aa0e32752e8a6559082f8b6f412136f4f230a778"),
+    "frontend/src/lib/api/client.ts": ("9416eaf42ea9a8314049a80c82336ff86b0b75d0", "3a6fc6a714bd3c4f7e0002401779d51212b0b0f6"),
+    "frontend/src/lib/api/contracts.ts": ("912a17dfb527d092abff02b5a3887d7fa2f95a8f", "5616e2af775a46ffc2d079cea58093f1f53f201f"),
+    "frontend/src/lib/jobs/workspace.svelte.ts": ("45267c20a45d9836e274932f6ca4f3488c9b9b22", "f22063a4d3ecde5ee951f6fd4c248deac2d54e54"),
+    "frontend/tests/go-embed.mjs": ("ad1e07368116c516dce9678e2c0ab84f0df043c8", "1522244c115ad67a7dc0b671ace071cac183952e"),
+    "frontend/tests/preview.mjs": ("54477e02be21efd00d321b99b55e91d6130bf4b6", "c1e7584faba914346fa3a2e4ec93d5d742dda08f"),
+    "frontend/tests/user-workflows.mjs": ("7393d5d7e224ee0e49968fd1854104cd9bc6c738", "c024fed55ce7686befcb2b543c089291bc161480"),
+    "frontend/token.html": ("74a81d8b0c6da73c17c845f1f22d5be32560459e", "09077b481121fcae6b757cbd9dc5d8423f1e9c65"),
+    "pdf_output_label_test.go": ("7ad0a45075ee3da899807367823933c9e40a70e8", "47ae1fffd78167263cfbc9180a6bbf69c3fa35fe"),
+    "tests/browser-e2e.mjs": ("0afe9ccdb26452a54926fee53042f5caf769d598", "09189cb1468acb116c8453352be5a9607a9de4f4"),
+    "web/admin.js": ("6594a7ae3612cb2bdac35c4ce5c78b5ec2962401", "08ee92ecd549e2343ac3dae7b8de0421e9bba5a9"),
+    "web/app.js": ("75c5ebe505689aaffcf854e1274c3ddfdbf50f11", "121df7a54d7431582dbc1d937840373dee2a9d3a"),
+    "web/google.html": ("8454f451728405fc72ba9f0fd517a4c523f1a18e", "2fd1e23d1d0bda292988debd05080f25d872b306"),
+    "web/google.js": ("182740244bfcad16d86522ec8f381f251ecf46b9", "652fa45a1e2bf42b54305586b26085a70c29731c"),
+    "web/index.html": ("a7b7f7cfbce92e1b8a561e42d15bd12c472ae27d", "cf93e59135e1811e03ec9f8a53cbba15e460430b"),
+    "web/workspace.js": ("138b1321ce86a1c1c234556fbe3f3e7c114c7036", "75ec7e45ebad3fddbbf223bca2edef9205de43b2"),
+}
+WEB_PRESENTATION = {b"frontend/src/app.css", b"frontend/public/favicon.svg",
+    b"frontend/public/logo.svg", b"web/readability.css", b"web/style.css", b"web/tokens.css"}
+REGULAR_EDIT = re.compile(rb":100644 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) M")
+
+
+def regular_edits(rows):
+    need(len(rows) >= 3 and len(rows) % 2 == 1 and rows[-1] == b"")
+    edits = {}
+    for header, path in zip(rows[:-1:2], rows[1:-1:2]):
+        pair = REGULAR_EDIT.fullmatch(header)
+        need(path and path not in edits and pair is not None and pair[1] != pair[2])
+        edits[path] = tuple(x.decode("ascii") for x in pair.groups())
+    return edits
+
+
+def reviewed_web_delta(rows):
+    need(regular_edits(rows) == {path.encode("ascii"): pair for path, pair in REVIEWED_WEB_EDGE.items()})
+
+
+def reviewed_web_bridge(git, anchor):
+    need(git("rev-list", "--parents", "-n", "1", anchor).split() ==
+         [anchor.encode(), REVIEWED_WEB_PARENT.encode()])
+    edits = git("diff-tree", "--no-commit-id", "--raw", "-r", "-z",
+                "--no-renames", "--no-abbrev", REVIEWED_WEB_PARENT, anchor, "--").split(b"\\0")
+    need(set(regular_edits(edits)) == REVIEWED_WEB_BRIDGE_EDITS)
+
+
 def api_get(path):
     # Public pinned repository metadata only; no new token or permissions.
     from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -131,6 +184,9 @@ def reviewed_main(anchor, base, source, start, now, git, api, *, product=False):
     need(all(OID.fullmatch(v) and v != "0"*40 for v in (anchor, base, source)))
     history = git("rev-list", "--reverse", "--parents", anchor+".."+source).splitlines()
     previous = anchor
+    web_lane = product and git("rev-list", "--parents", "-n", "1", anchor).split() == [anchor.encode(), REVIEWED_WEB_PARENT.encode()]
+    if web_lane:
+        reviewed_web_bridge(git, anchor)
     for line in history:
         edge = line.split()
         need(len(edge) == 2 and edge[1] == previous.encode())
@@ -138,7 +194,12 @@ def reviewed_main(anchor, base, source, start, now, git, api, *, product=False):
         need(OID.fullmatch(child) and child != previous)
         rows = git("diff-tree", "--no-commit-id", "--raw", "-r", "-z",
                    "--no-renames", "--no-abbrev", previous, child, "--").split(b"\0")
-        if product:
+        if web_lane:
+            if previous == anchor:
+                reviewed_web_delta(rows)
+            else:
+                need(set(regular_edits(rows)) <= WEB_PRESENTATION)
+        elif product:
             product_delta(rows)
         else:
             need(len(rows) == 3 and rows[1:] == [PATH, b""])
@@ -149,6 +210,10 @@ def reviewed_main(anchor, base, source, start, now, git, api, *, product=False):
         need(type(matches) is list and len(matches) == 1)
         number = matches[0]["number"]
         need(type(number) is int and number > 0)
+        if web_lane:
+            need((number == REVIEWED_WEB_PR) == (previous == anchor))
+        else:
+            need(number != REVIEWED_WEB_PR)
         pins = dict(PILOT_REVIEWED_PR_HEAD=matches[0]["head"]["sha"],
                     PILOT_REVIEWED_PR_TREE=git("rev-parse", child+"^{tree}").strip().decode("ascii"))
         reviewed_merge(pins, child, start, now, git, api, number=number, current=source)
