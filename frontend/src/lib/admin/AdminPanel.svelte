@@ -3,6 +3,7 @@
   import { Card } from "$lib/components/ui/card";
   import { Button } from "$lib/components/ui/button";
   import { AdminClient } from "./client";
+  import { ApiFailure } from "../api/client";
   import {
     CANCEL_REASONS, ROLE_NAMES, dateText, gib,
     type AdminSummary, type AdminJob, type AdminUser, type AdminAudit,
@@ -52,6 +53,10 @@
     return ()=>{alive=false;pending=null;dialog?.close();};
   });
   function message(err:unknown):string {
+    if (err instanceof ApiFailure) {
+      if(err.status===409 || err.status===428)return "รายการนี้ถูกเปลี่ยนแปลงแล้ว กรุณารีเฟรชก่อนดำเนินการอีกครั้ง";
+      if(err.status===429)return "ดำเนินการบ่อยเกินไป กรุณาลองอีกครั้งภายหลัง";
+    }
     return "ทำรายการไม่สำเร็จ ลองใหม่อีกครั้ง หากยังไม่ได้ ให้แจ้งผู้ดูแล";
   }
   async function refreshAll():Promise<void> {
