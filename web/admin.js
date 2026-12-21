@@ -8,7 +8,7 @@
 
   function report(message) {
     const el = $('adminError');
-    el.textContent = message || '';
+    el.textContent = message ? 'ทำรายการไม่สำเร็จ ลองใหม่อีกครั้ง หากยังไม่ได้ ให้แจ้งผู้ดูแล' : '';
     el.hidden = !message;
   }
   async function api(path, options) {
