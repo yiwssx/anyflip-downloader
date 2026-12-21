@@ -1,0 +1,194 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"os"
+	"regexp"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const stageDrainDir = "/tmp/anyflip-stage-drain"
+const stageDrainSocket = stageDrainDir + "/control.sock"
+const stageDrainMaxHold = 60 * time.Second
+
+var stageDrainHex = regexp.MustCompile(`^[0-9a-f]+$`)
+
+// stageDrainBinding is provided by the future verified Staging caller, never
+// constructed from a socket request. This prototype does not verify signatures,
+// authorize stop, or enable a listener in any application entry point.
+type stageDrainBinding struct {
+	Container string `json:"container"`
+	Image     string `json:"image"`
+	Started   string `json:"started"`
+	Successor string `json:"successor"`
+	Receipt   string `json:"receipt"`
+}
+
+type stageDrainRequest struct {
+	Operation string `json:"operation"`
+	Binding   stageDrainBinding `json:"binding"`
+}
+
+type stageDrainBridge struct {
+	mu sync.Mutex
+	web *webServer
+	binding stageDrainBinding
+	expires time.Time
+	// verify must independently recheck exact live Staging runtime, signed
+	// successor receipt and bounded authority, observing the context deadline.
+	verify func(context.Context, stageDrainBinding) bool
+	lease *webJobDrain
+	spent bool
+}
+
+func (b stageDrainBinding) valid() bool {
+	hex := func(s string, n int) bool {
+		return len(s) == n && stageDrainHex.MatchString(s)
+	}
+	_, err := time.Parse(time.RFC3339Nano, b.Started)
+	return err == nil && len(b.Started) <= 40 &&
+		hex(b.Container, 64) && len(b.Image) == 71 && b.Image[:7] == "sha256:" && hex(b.Image[7:], 64) &&
+		hex(b.Successor, 40) && hex(b.Receipt, 64)
+}
+
+func (b *stageDrainBridge) releaseLocked() {
+	if b.lease != nil {
+		b.web.endWebJobDrain(b.lease)
+		b.lease = nil
+	}
+}
+
+func (b *stageDrainBridge) operation(ctx context.Context, req stageDrainRequest) string {
+	if req.Binding != b.binding || !b.binding.valid() || b.web == nil {
+		return "refused"
+	}
+	proof := false
+	if req.Operation == "acquire" || req.Operation == "status" {
+		now := time.Now()
+		proof = now.Before(b.expires) && b.expires.Sub(now) <= stageDrainMaxHold &&
+			ctx.Err() == nil && b.verify != nil && b.verify(ctx, b.binding)
+	}
+	// Do not hold the lease lock across external revalidation.
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if req.Operation == "release" && b.lease != nil {
+		b.releaseLocked()
+		return "released"
+	}
+	if req.Operation != "acquire" && req.Operation != "status" {
+		return "refused"
+	}
+	if (req.Operation == "status" && b.lease == nil) || (req.Operation == "acquire" && b.spent) {
+		return "refused"
+	}
+	if !proof || ctx.Err() != nil || !time.Now().Before(b.expires) {
+		b.releaseLocked()
+		return "refused"
+	}
+	if req.Operation == "acquire" {
+		hold := b.web.beginWebJobDrain()
+		if hold == nil {
+			return "refused"
+		}
+		b.lease, b.spent = hold, true
+		time.AfterFunc(time.Until(b.expires), func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.lease == hold {
+				b.releaseLocked()
+			}
+		})
+	}
+	if b.web.webJobsDrained(b.lease) {
+		return "drained"
+	}
+	return "draining"
+}
+
+// stageDrainRootPeer checks kernel credentials, not client-supplied data.
+func stageDrainRootPeer(c *net.UnixConn) bool {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var cred *syscall.Ucred
+	var sockErr error
+	err = raw.Control(func(fd uintptr) {
+		cred, sockErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	})
+	return err == nil && sockErr == nil && cred != nil && cred.Uid == 0
+}
+
+func (b *stageDrainBridge) serve(ctx context.Context) error {
+	if os.Geteuid() != 10001 || os.Getegid() != 10001 || b.web == nil || b.verify == nil ||
+		!b.binding.valid() || !time.Now().Before(b.expires) || time.Until(b.expires) > stageDrainMaxHold {
+		return os.ErrPermission
+	}
+	if err := os.Mkdir(stageDrainDir, 0750); err != nil {
+		return err // Never reuse, unlink, or listen in a preexisting directory.
+	}
+	defer os.Remove(stageDrainDir)
+	if err := os.Chmod(stageDrainDir, 0750); err != nil {
+		return err
+	}
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: stageDrainSocket, Net: "unix"})
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	if err := os.Chmod(stageDrainSocket, 0660); err != nil {
+		return err
+	}
+	// GID 10001 provides DAC access without granting capabilities; the peer
+	// must additionally be UID 0. No HTTP/TCP listener or user-token action.
+	stop := context.AfterFunc(ctx, func() { _ = l.Close() })
+	defer stop()
+	defer func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.releaseLocked()
+	}()
+	for {
+		c, err := l.AcceptUnix()
+		if err != nil {
+			return err
+		}
+		b.servePeer(ctx, c)
+	}
+}
+
+func (b *stageDrainBridge) servePeer(ctx context.Context, c *net.UnixConn) {
+	defer c.Close()
+	if !stageDrainRootPeer(c) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	if err := c.SetDeadline(deadline); err != nil {
+		return
+	}
+	d := json.NewDecoder(io.LimitReader(c, 1024))
+	d.DisallowUnknownFields()
+	var req stageDrainRequest
+	var extra any
+	// The reviewed client must half-close its write side; exactly one object.
+	if d.Decode(&req) != nil || d.Decode(&extra) != io.EOF {
+		return
+	}
+	reply := b.operation(ctx, req)
+	if err := json.NewEncoder(c).Encode(reply); err != nil && req.Operation == "acquire" && reply != "refused" {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if req.Binding == b.binding {
+			b.releaseLocked()
+		}
+	}
+}
