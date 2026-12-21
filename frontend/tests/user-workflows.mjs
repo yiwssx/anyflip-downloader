@@ -47,7 +47,7 @@ try {
     });
     await page.goto(base+"/token.html",{waitUntil:"networkidle"});
     assert.equal(requests,0,"no token should mean no API calls");
-    const createNav=page.getByRole("navigation",{name:"หน้าในระบบ"}).getByRole("button",{name:"ดาวน์โหลด"});
+    const createNav=page.getByRole("navigation",{name:"หน้าในระบบ"}).getByRole("button",{name:"ดาวน์โหลด",exact:true});
     await createNav.click();
     assert.equal(await page.getByRole("button",{name:/เริ่มดาวน์โหลด/}).isDisabled(),true);
     assert.equal(await page.locator('#token,input[type="password"]').count(),0);
@@ -99,7 +99,7 @@ try {
     assert.ok(meCalls>=1);
     assert.equal(await page.title(),"RCAT AnyFlip · Download Workspace");
     assert.equal(await page.locator('#token,input[type="password"]').count(),0);
-    await page.getByRole("navigation",{name:"เมนูหลักสำหรับมือถือ"}).getByRole("button",{name:"ดาวน์โหลด"}).click();
+    await page.getByRole("navigation",{name:"เมนูหลักสำหรับมือถือ"}).getByRole("button",{name:"ดาวน์โหลด",exact:true}).click();
     await page.locator("#bookURL").fill("https://anyflip.com/publisher/malformed");
     await page.getByRole("button",{name:/เริ่มดาวน์โหลด/}).click();
     await page.getByRole("alert").filter({hasText:"ลิงก์นี้ไม่ใช่ลิงก์หนังสือ AnyFlip"}).waitFor();
@@ -141,7 +141,7 @@ try {
     });
     await page.addInitScript(value=>sessionStorage.setItem("anyflip-access-token",value),token);
     await page.goto(base+"/token.html",{waitUntil:"networkidle"});
-    await page.getByRole("navigation",{name:"หน้าในระบบ"}).getByRole("button",{name:"ดาวน์โหลด"}).click();
+    await page.getByRole("navigation",{name:"หน้าในระบบ"}).getByRole("button",{name:"ดาวน์โหลด",exact:true}).click();
     await page.getByText("ดาวน์โหลดหลายเล่ม").click();
     await page.locator("#batchURLs").fill("https://anyflip.com/publisher/one\nhttps://anyflip.com/publisher/two");
     await page.getByRole("button",{name:"เริ่มดาวน์โหลดหลายเล่ม"}).click();

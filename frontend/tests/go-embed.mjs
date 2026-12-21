@@ -51,7 +51,7 @@ try{
     assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--primary").trim()),"#176b3c");
     if(candidate.mode==="token"){
       await page.getByRole("navigation",{name:"เมนูหลักสำหรับมือถือ"})
-        .getByRole("button",{name:"ดาวน์โหลด"}).click();
+        .getByRole("button",{name:"ดาวน์โหลด",exact:true}).click();
       assert.equal(await page.locator('#token,input[type="password"]').count(),0);
       const unauthorized=await context.request.get(candidate.base+"/api/jobs");
       assert.equal(unauthorized.status(),401,"Svelte UI must never bypass Go API authorization");

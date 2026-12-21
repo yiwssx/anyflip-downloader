@@ -133,7 +133,7 @@ try {
     await page.screenshot({ path: path.join(outputDir, `overview-dark-${viewport.width}.png`), fullPage: true });
 
     const downloadNav = viewport.width < 768 ? mobile : desktop;
-    await downloadNav.getByRole("button", { name: "ดาวน์โหลด" }).click();
+    await downloadNav.getByRole("button", { name: "ดาวน์โหลด", exact: true }).click();
     await page.getByRole("heading", { name: "ดาวน์โหลดหนังสือ" }).waitFor();
     assert.equal(await page.getByRole("button", { name: /เริ่มดาวน์โหลด/ }).isDisabled(), true);
     assert.equal(await page.getByLabel("ลิงก์หนังสือ AnyFlip").isDisabled(), true);
