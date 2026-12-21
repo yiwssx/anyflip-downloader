@@ -142,7 +142,7 @@ try {
     await page.addInitScript(value=>sessionStorage.setItem("anyflip-access-token",value),token);
     await page.goto(base+"/token.html",{waitUntil:"networkidle"});
     await page.getByRole("navigation",{name:"หน้าในระบบ"}).getByRole("button",{name:"ดาวน์โหลด",exact:true}).click();
-    await page.getByText("ดาวน์โหลดหลายเล่ม").click();
+    await page.getByText("ดาวน์โหลดหลายเล่ม",{exact:true}).click();
     await page.locator("#batchURLs").fill("https://anyflip.com/publisher/one\nhttps://anyflip.com/publisher/two");
     await page.getByRole("button",{name:"เริ่มดาวน์โหลดหลายเล่ม"}).click();
     await page.getByRole("button",{name:"ยกเลิกงาน"}).waitFor({timeout:7000});
