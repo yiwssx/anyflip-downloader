@@ -428,3 +428,44 @@ class ReviewedWebEdgeTests(unittest.TestCase):
                      self.rows[:-1] + self.rows[:2] + [b""]]:
             with self.subTest(rows=rows[:2]), self.assertRaises(ValueError):
                 guard.reviewed_web_delta(rows)
+
+
+class ReviewedWebPublisherSequenceTests(ReviewedProductTests):
+    """Use actual Git ancestry/modes/trees, with a disposable GitHub review fixture."""
+
+    def test_exact_bootstrap_then_only_presentation_successor(self):
+        from unittest.mock import patch
+        self.git("reset", "--hard", self.anchor)
+        base = self.anchor
+        paths = ("frontend/src/App.svelte", "web/app.js")
+        self.write(paths[1], "before")
+        base = self.commit("review base")
+        self.write("scripts/anyflip-pilot-publisher.py", "trusted publisher")
+        self.write("tests/test_anyflip_pilot_publisher.py", "publisher tests")
+        self.anchor = self.commit("tooling bridge")
+        self.write(paths[0], "<p>Approved</p>")
+        self.write(paths[1], "approved exact UX edit")
+        self.source = self.commit("verified Web PR")
+        exact = {p: tuple(self.git("rev-parse", commit+":"+p).strip().decode()
+                         for commit in (base, self.source)) for p in paths}
+        bootstrap = self.source
+
+        def verify(**kwargs):
+            env, event, rows = self.fixture(**kwargs)
+            key = "/commits/"+bootstrap+"/pulls?per_page=100"
+            merged = rows[key][0]
+            merged["number"] = guard.REVIEWED_WEB_PR
+            rows["/pulls/"+str(guard.REVIEWED_WEB_PR)] = merged
+            return guard.validate(env, event, self.git, self.now, rows.__getitem__)
+
+        with patch.multiple(guard, REVIEWED_WEB_PARENT=base, REVIEWED_WEB_EDGE=exact):
+            self.assertEqual(verify(), "v0.2.0-rc.120")
+            self.write("frontend/src/app.css", ":root { color: green; }")
+            self.source = self.commit("second reviewed presentation change")
+            self.assertEqual(verify(), "v0.2.0-rc.121")
+            with self.assertRaises(ValueError):
+                verify(owner=7)
+            self.write(paths[1], "different unchecked executable edit")
+            self.source = self.commit("outside reviewed successor scope")
+            with self.assertRaises(ValueError):
+                verify()
