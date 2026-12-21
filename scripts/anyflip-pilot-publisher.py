@@ -112,7 +112,9 @@ def product_delta(rows):
 REVIEWED_WEB_PR = 168
 REVIEWED_WEB_PARENT = "51081dc08d9a7d86bf3c6a893dfe7b4f95efa10d"
 REVIEWED_WEB_BRIDGE_EDITS = {b"scripts/anyflip-pilot-publisher.py",
-                             b"tests/test_anyflip_pilot_publisher.py"}
+                             b"tests/test_anyflip_pilot_publisher.py",
+                             b"deploy/staging/anyflip-reusable-stage-adapter.py",
+                             b"tests/test_reusable_stage_adapter.py"}
 REVIEWED_WEB_EDGE = {
     "frontend/src/App.svelte": ("2ba5b44d1f1496aae0bc96ceafcc645d6ed834d3", "055a3ca10bd4168c6f9557f1de2b60493b9a1b28"),
     "frontend/src/FunctionalApp.svelte": ("8165acbddb55653e4229857f6fe5e8b27cb49a3a", "170ea3ebd9cf96b0088e4f24f26b60031f718a08"),

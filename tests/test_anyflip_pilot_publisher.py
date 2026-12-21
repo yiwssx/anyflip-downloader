@@ -439,9 +439,11 @@ class ReviewedWebPublisherSequenceTests(ReviewedProductTests):
         base = self.anchor
         paths = ("frontend/src/App.svelte", "web/app.js")
         self.write(paths[1], "before")
+        for path in guard.REVIEWED_WEB_BRIDGE_EDITS:
+            self.write(path.decode(), "previous tooling")
         base = self.commit("review base")
-        self.write("scripts/anyflip-pilot-publisher.py", "trusted publisher")
-        self.write("tests/test_anyflip_pilot_publisher.py", "publisher tests")
+        for path in guard.REVIEWED_WEB_BRIDGE_EDITS:
+            self.write(path.decode(), "exact guarded bridge update")
         self.anchor = self.commit("tooling bridge")
         self.write(paths[0], "<p>Approved</p>")
         self.write(paths[1], "approved exact UX edit")
