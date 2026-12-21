@@ -19,10 +19,11 @@ func fixtureStageDrain(t *testing.T, ttl time.Duration) *stageDrainBridge {
 		binding: stageDrainBinding{
 			Container: strings.Repeat("a", 64), Image: "sha256:" + strings.Repeat("b", 64),
 			Started: "2026-12-01T02:03:04.000000001Z",
-			Successor: strings.Repeat("c", 40), Receipt: strings.Repeat("d", 64),
+			Successor: strings.Repeat("c", 40), Receipt: strings.Repeat("d", 64), HoldNonce: strings.Repeat("e", 64),
 		},
 		expires: time.Now().Add(ttl),
 		verify: func(context.Context, stageDrainBinding) bool { return true },
+		verifyReservation: func(context.Context, stageDrainReservation) bool { return true },
 	}
 }
 

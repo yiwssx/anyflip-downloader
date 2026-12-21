@@ -30,6 +30,7 @@ type stageDrainBinding struct {
 	Started string `json:"started"`
 	Successor string `json:"successor"`
 	Receipt string `json:"receipt"`
+	HoldNonce string `json:"hold_nonce"`
 }
 
 type stageDrainRequest struct {
@@ -45,6 +46,8 @@ type stageDrainBridge struct {
 	// verify must independently recheck exact live Staging runtime, signed
 	// successor receipt and bounded authority, observing the context deadline.
 	verify func(context.Context, stageDrainBinding) bool
+	// Never implement this by merely echoing a request or trusting socket UID.
+	verifyReservation func(context.Context, stageDrainReservation) bool
 	lease *webJobDrain
 	spent bool
 }
@@ -56,7 +59,8 @@ func (b stageDrainBinding) valid() bool {
 	_, err := time.Parse(time.RFC3339Nano, b.Started)
 	return err == nil && len(b.Started) <= 40 &&
 		hex(b.Container, 64) && len(b.Image) == 71 && b.Image[:7] == "sha256:" && hex(b.Image[7:], 64) &&
-		hex(b.Successor, 40) && hex(b.Receipt, 64)
+		hex(b.Successor, 40) && hex(b.Receipt, 64) && hex(b.HoldNonce, 64) &&
+		b.HoldNonce != "0000000000000000000000000000000000000000000000000000000000000000"
 }
 
 func (b *stageDrainBridge) releaseLocked() {
@@ -221,20 +225,33 @@ func readStageDrainRequest(src io.Reader) (stageDrainRequest, bool) {
 	return req, true
 }
 
+// stageDrainReservation identifies an independently verified, immutable
+// host reservation. The app holds no host journal credentials and this
+// source-only prototype does not supply the verifier or a commit opcode.
+type stageDrainReservation struct {
+	Binding stageDrainBinding
+	JournalDigest string
+	Expires time.Time
+}
+
 // commitEmpty is an internal proof-of-concept handoff, not a socket operation.
 // The future caller must first authorize the exact runtime and successor and
 // provide the original hold and normal in-process lifecycle cancellation.
 // The runner must still read back the actual stopped epoch independently.
-func (b *stageDrainBridge) commitEmpty(ctx context.Context, binding stageDrainBinding,
+func (b *stageDrainBridge) commitEmpty(ctx context.Context, reservation stageDrainReservation,
 	hold *webJobDrain, shutdown context.CancelFunc) bool {
-	if !binding.valid() || binding != b.binding || hold == nil || shutdown == nil || b.web == nil {
+	binding := reservation.Binding
+	if !binding.valid() || binding != b.binding || hold == nil || shutdown == nil || b.web == nil ||
+		len(reservation.JournalDigest) != 71 || reservation.JournalDigest[:7] != "sha256:" ||
+		!stageDrainHex.MatchString(reservation.JournalDigest[7:]) || !reservation.Expires.Equal(b.expires) {
 		return false
 	}
 	ctx, cancel := context.WithDeadline(ctx, b.expires)
 	defer cancel()
 	now := time.Now()
 	verified := now.Before(b.expires) && b.expires.Sub(now) <= stageDrainMaxHold &&
-		ctx.Err() == nil && b.verify != nil && b.verify(ctx, binding)
+		ctx.Err() == nil && b.verify != nil && b.verify(ctx, binding) &&
+		b.verifyReservation != nil && b.verifyReservation(ctx, reservation) && ctx.Err() == nil
 
 	b.mu.Lock()
 	if b.lease != hold {

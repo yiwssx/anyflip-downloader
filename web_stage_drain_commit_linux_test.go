@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,7 +25,7 @@ func TestStageDrainCommitEmptySealsAgainstConcurrentAdmissionAndRelease(t *testi
 	finish := make(chan struct{})
 	first := make(chan bool, 1)
 	go func() {
-		first <- b.commitEmpty(ctx, b.binding, lease, func() {
+		first <- b.commitEmpty(ctx, fixtureDrainReservation(b, b.binding), lease, func() {
 			callbacks.Add(1)
 			close(started)
 			<-finish
@@ -51,7 +52,7 @@ func TestStageDrainCommitEmptySealsAgainstConcurrentAdmissionAndRelease(t *testi
 			t.Errorf("admission reopened during handoff: %d %v", status, err)
 		}
 	}()
-	if b.commitEmpty(ctx, b.binding, lease, func() { callbacks.Add(1) }) {
+	if b.commitEmpty(ctx, fixtureDrainReservation(b, b.binding), lease, func() { callbacks.Add(1) }) {
 		t.Error("second commit succeeded")
 	}
 	wg.Wait()
@@ -74,10 +75,10 @@ func TestStageDrainCommitRefusesBusyWrongAndExpired(t *testing.T) {
 	bad.Started = "2026-12-02T02:03:04Z"
 	var invoked bool
 	callback := func() { invoked = true }
-	if b.commitEmpty(ctx, bad, hold, callback) || b.lease != hold {
+	if b.commitEmpty(ctx, fixtureDrainReservation(b, bad), hold, callback) || b.lease != hold {
 		t.Fatal("wrong epoch changed exact lease")
 	}
-	if b.commitEmpty(ctx, b.binding, hold, callback) || b.lease != nil || invoked {
+	if b.commitEmpty(ctx, fixtureDrainReservation(b, b.binding), hold, callback) || b.lease != nil || invoked {
 		t.Fatal("busy commit changed into shutdown or stranded hold")
 	}
 	if next := b.web.beginWebJobDrain(); next == nil {
@@ -96,7 +97,28 @@ func TestStageDrainCommitRefusesBusyWrongAndExpired(t *testing.T) {
 		expired.web.beginWebJobDrain() != nil || !expired.web.endWebJobDrain(held) {
 		t.Fatal("expired check committed or modified the lease")
 	}
-	if expired.commitEmpty(ctx, expired.binding, held, callback) || invoked {
+	if expired.commitEmpty(ctx, fixtureDrainReservation(expired, expired.binding), held, callback) || invoked {
 		t.Fatal("stale hold invoked shutdown")
+	}
+}
+
+func fixtureDrainReservation(b *stageDrainBridge, binding stageDrainBinding) stageDrainReservation {
+	return stageDrainReservation{Binding: binding, JournalDigest: "sha256:" + strings.Repeat("a", 64), Expires: b.expires}
+}
+
+func TestStageDrainCommitWithoutIndependentReservationVerifierRefuses(t *testing.T) {
+	b := fixtureStageDrain(t, 5*time.Second)
+	ctx := context.Background()
+	if b.operation(ctx, stageDrainRequest{"acquire", b.binding}) != "drained" {
+		t.Fatal("lease unavailable")
+	}
+	b.verifyReservation = nil
+	if b.commitEmpty(ctx, fixtureDrainReservation(b, b.binding), b.lease, func() { t.Error("shutdown invoked") }) {
+		t.Fatal("unverified caller-supplied digest committed")
+	}
+	if live := b.web.beginWebJobDrain(); live == nil {
+		t.Fatal("unverified proof stranded admissions")
+	} else {
+		b.web.endWebJobDrain(live)
 	}
 }
