@@ -38,9 +38,9 @@ func TestP1WebPageExplainsImageBasedPDF(t *testing.T) {
 	}
 	page := string(data)
 	for _, text := range []string{
-		"Image-based PDF",
-		"ดาวน์โหลด Image-based PDF",
-		"ไม่ใช่ PDF ต้นฉบับ",
+		"ดาวน์โหลด PDF",
+		"ดาวน์โหลดเฉพาะหนังสือที่คุณมีสิทธิ์ดาวน์โหลด",
+		"เลือกหรือค้นหาข้อความไม่ได้",
 	} {
 		if !strings.Contains(page, text) {
 			t.Fatalf("Web GUI does not explain output artifact with %q", text)
