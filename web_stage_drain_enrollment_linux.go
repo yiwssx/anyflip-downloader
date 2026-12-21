@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"io"
 	"net"
 	"os"
 	"syscall"
@@ -28,6 +29,7 @@ type stageDrainSession struct {
 	b *stageDrainBridge
 	seen map[string]bool
 	hostname string
+	committed bool
 }
 
 func exactStageTmpfs() bool {
@@ -101,7 +103,7 @@ func (s *stageDrainSession) operation(ctx context.Context, req stageDrainRequest
 			verify: func(c context.Context, observed stageDrainBinding) bool {
 				host, err := os.Hostname()
 				return c.Err() == nil && err == nil && host == s.hostname && observed == binding && exactStageTmpfs()
-			}, verifyReservation: protectedStageProofVerifier(pin), shutdown: s.shutdown}
+			}, verifyReservation: protectedStageProofVerifier(pin), shutdown: func() { s.committed = true }}
 		s.seen[binding.HoldNonce] = true
 		return "enrolled"
 	}
@@ -130,7 +132,16 @@ func (s *stageDrainSession) servePeer(ctx context.Context, c *net.UnixConn) {
 	if !ok {
 		return
 	}
+	s.respond(ctx, c, req)
+}
+
+func (s *stageDrainSession) respond(ctx context.Context, c io.Writer, req stageDrainRequest) {
 	answer := s.operation(ctx, req)
+	if s.committed {
+		// Attempt the authenticated ACK while PID 1 is still alive. Admission
+		// is already irreversibly sealed; even a failed write must exit.
+		defer s.shutdown()
+	}
 	if json.NewEncoder(c).Encode(answer) != nil && req.Operation == "acquire" && answer != "refused" && s.b != nil {
 		s.b.mu.Lock()
 		defer s.b.mu.Unlock()

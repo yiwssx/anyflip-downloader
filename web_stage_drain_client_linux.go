@@ -69,6 +69,8 @@ func exchangeStageDrain(ctx context.Context, conn *net.UnixConn, req stageDrainR
 		return "", errStageDrainClient
 	}
 	switch result {
+	case "refused":
+		return result, nil
 	case "draining", "drained":
 		if req.Operation == "acquire" || req.Operation == "status" {
 			return result, nil

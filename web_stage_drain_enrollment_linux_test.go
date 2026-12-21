@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -31,5 +32,30 @@ func TestStageNativeEnrollmentDoesNotAuthorizeCommit(t *testing.T) {
 	req.JournalDigest = "sha256:" + strings.Repeat("2", 64)
 	if got := s.operation(ctx, req); got != "refused" {
 		t.Fatalf("commit without held/durable proof: %s", got)
+	}
+}
+
+type stageReplyFixture func([]byte) (int, error)
+func (w stageReplyFixture) Write(p []byte) (int, error) { return w(p) }
+
+func TestStageNativeCommitAttemptsAckBeforeShutdownEvenOnWriteError(t *testing.T) {
+	for _, failWrite := range []bool{false, true} {
+		b := fixtureStageDrain(t, 5*time.Second)
+		ctx := context.Background()
+		called := 0
+		s := &stageDrainSession{web: b.web, b: b, shutdown: func() { called++ }}
+		b.shutdown = func() { s.committed = true }
+		acquire := stageDrainRequest{Operation: "acquire", Binding: b.binding}
+		if s.operation(ctx, acquire) != "drained" { t.Fatal("hold unavailable") }
+		req := stageDrainRequest{Operation: "commit", Binding: b.binding,
+			Expires: &b.expires, JournalDigest: "sha256:" + strings.Repeat("a", 64)}
+		s.respond(ctx, stageReplyFixture(func(p []byte) (int, error) {
+			if called != 0 || string(p) != "\"committed\"\n" || b.web.beginWebJobDrain() != nil {
+				t.Fatalf("ACK ordering/atomic barrier incorrect: %s, %d", p, called)
+			}
+			if failWrite { return 0, errors.New("fixture write error") }
+			return len(p), nil
+		}), req)
+		if called != 1 { t.Fatal("shutdown callback not delivered exactly once") }
 	}
 }
