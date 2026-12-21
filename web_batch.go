@@ -17,6 +17,7 @@ const maxWebBatchJobs = 8
 var (
 	errWebQueueFull = errors.New("job queue is full")
 	errWebShuttingDown = errors.New("server is shutting down")
+	errWebJobDrain = errors.New("job admission is paused")
 )
 
 type webJobSpec struct {
@@ -84,6 +85,11 @@ func (s *webServer) enqueueWebJobsForOwner(specs []webJobSpec, owner string) ([]
 		cancelAll()
 		return nil, http.StatusServiceUnavailable, errWebShuttingDown
 	}
+	if s.jobDrain != nil {
+		s.mu.Unlock()
+		cancelAll()
+		return nil, http.StatusServiceUnavailable, errWebJobDrain
+	}
 	pending := 0
 	for _, other := range s.jobs {
 		if other.stage != "completed" && other.stage != "failed" && other.stage != "cancelled" {
@@ -108,12 +114,13 @@ func (s *webServer) enqueueWebJobsForOwner(specs []webJobSpec, owner string) ([]
 		response = append(response, s.snapshot(q.job))
 	}
 	s.jobsWG.Add(len(queued))
+	s.admittedWorkers += len(queued)
 	s.mu.Unlock()
 
 	for _, q := range queued {
 		q := q
 		go func() {
-			defer s.jobsWG.Done()
+			defer s.finishAdmittedWorker()
 			spec := q.job.spec
 			s.runJob(q.ctx, q.job, spec.URL, spec.Title, spec.Threads, spec.BestQuality)
 		}()
