@@ -204,7 +204,7 @@
           <Card class="max-w-3xl space-y-6 p-6 sm:p-8">
 
             <div class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border p-4">
-              <div><p class="font-semibold">ธีมของแอป</p></div>
+              <div><p class="font-semibold">ธีมของแอป</p><p class="mt-1 text-sm text-muted-foreground">เลือกโหมดสว่างหรือมืดจากปุ่มรูปดวงอาทิตย์หรือดวงจันทร์</p></div>
               <Button variant="outline" onclick={toggleTheme}>
                 {#if isDark}<Sun size={18} aria-hidden="true" /> โหมดสว่าง{:else}<Moon size={18} aria-hidden="true" /> โหมดมืด{/if}
               </Button>

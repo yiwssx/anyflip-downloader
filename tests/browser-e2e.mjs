@@ -246,7 +246,7 @@ test('mobile: batch jobs, cancellation, history and retry', { timeout: 45_000 },
     assert.equal(retries, 1);
     assert.ok(await page.locator('#historyList').isVisible());
     await page.locator('#historyFilter').selectOption('completed');
-    assert.match(await page.locator('#historyList').innerText(), /สำเร็จ/);
+    assert.match(await page.locator('#historyList').innerText(), /พร้อมดาวน์โหลด PDF/);
     await page.locator('#historyFilter').selectOption('all');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2), false);
     assert.ok(await page.locator('.nav-link[href="#batch"]').isVisible());
