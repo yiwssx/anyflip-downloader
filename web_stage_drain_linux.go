@@ -115,16 +115,24 @@ func (b *stageDrainBridge) operation(ctx context.Context, req stageDrainRequest)
 
 // stageDrainRootPeer checks kernel credentials, not client-supplied data.
 func stageDrainRootPeer(c *net.UnixConn) bool {
+	cred := stageDrainPeerCred(c)
+	return cred != nil && cred.Uid == 0
+}
+
+func stageDrainPeerCred(c *net.UnixConn) *syscall.Ucred {
 	raw, err := c.SyscallConn()
 	if err != nil {
-		return false
+		return nil
 	}
 	var cred *syscall.Ucred
 	var sockErr error
 	err = raw.Control(func(fd uintptr) {
 		cred, sockErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
 	})
-	return err == nil && sockErr == nil && cred != nil && cred.Uid == 0
+	if err != nil || sockErr != nil {
+		return nil
+	}
+	return cred
 }
 
 func (b *stageDrainBridge) serve(ctx context.Context) error {
