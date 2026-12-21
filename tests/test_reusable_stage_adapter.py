@@ -1026,6 +1026,40 @@ class BoundedCustodyTests(unittest.TestCase):
             obj["authority_digest"] = authority
         return rows, machine, now, raw
 
+    def test_reviewed_web_bootstrap_requires_exact_cold_projected_binding(self):
+        baseline = dict(adapter.BOUNDED_BASELINE, source_commit=adapter.REVIEWED_WEB_BOOTSTRAP_BASE)
+        with patch.object(adapter, "BOUNDED_BASELINE", baseline), \
+             patch.object(adapter, "COMPOSE_DIGEST", adapter.HANDOFF_COMPOSE_DIGEST):
+            rows, machine, now, raw = self.exact_fixture({"source": "c" * 40, "tree": "e" * 40})
+            policy, _, companion, attempt, resolved, receipt = rows
+            enrollment = companion["pending"]["anyflip"]
+            version = "v0.2.0-rc.121"
+            for item in (policy, enrollment, resolved["pins"]):
+                item["version"] = version
+            authority = adapter._bounded_hash(raw(companion))
+            for item in (policy, attempt, resolved):
+                item["authority_digest"] = authority
+            receipt["pins_digest"] = adapter._digest(resolved["pins"])
+            policy.update(kind=adapter.BOUNDED_COLD_KIND, execution_authorized=True,
+                          stopped_epoch=EPOCH, prior_work_acknowledgement=adapter.PRESERVATION_ACK)
+            binding = (baseline["source_commit"],policy["bridge"],enrollment["source"],
+                       enrollment["tree"],authority)
+
+            def parse(call_binding=binding):
+                return adapter._bounded_candidate(*(raw(x) for x in rows), machine, now,
+                                                  reviewed_web_bootstrap=call_binding)
+
+            self.assertEqual(parse()["source_commit"], binding[2])
+            for wrong in (None, ("0"*40,)+binding[1:], binding[:2]+("d"*40,)+binding[3:]):
+                with self.subTest(wrong=wrong), self.assertRaises(adapter.RotationRefused):
+                    parse(wrong)
+            with patch.object(adapter, "COMPOSE_DIGEST", "sha256:"+"0"*64), \
+                 self.assertRaises(adapter.RotationRefused):
+                parse()
+            policy["stopped_epoch"] = {"container_id": ID, "started_at": EPOCH["started_at"]}
+            with self.assertRaises(adapter.RotationRefused):
+                parse()
+
     def test_exact_companion_binds_source_to_independent_custody(self):
         rows, machine, now, raw = self.exact_fixture({"source": "c" * 40, "tree": "e" * 40})
         result = adapter._bounded_candidate(*(raw(x) for x in rows), machine, now)

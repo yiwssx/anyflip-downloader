@@ -1302,8 +1302,29 @@ def _bounded_hash(raw):
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
+# Private, in-process only. The hash-checked Control caller independently
+# verifies protected authority, the exact Git edge and signed custody.
+REVIEWED_WEB_BOOTSTRAP_BASE = "c68efef0ca3a21ab929803ebab2e3d69f717c1e1"
+
+
+def _reviewed_web_cold_binding(policy, companion, binding):
+    if (type(binding) is not tuple or len(binding) != 5
+            or COMPOSE_DIGEST != HANDOFF_COMPOSE_DIGEST
+            or BOUNDED_BASELINE == ANCHOR
+            or BOUNDED_BASELINE["source_commit"] != REVIEWED_WEB_BOOTSTRAP_BASE
+            or policy.get("kind") != BOUNDED_COLD_KIND
+            or policy.get("execution_authorized") is not True
+            or not _valid_stop_marker(policy.get("stopped_epoch"))):
+        return False
+    pending = companion.get("pending")
+    enrollment = pending.get("anyflip") if type(pending) is dict else None
+    return type(enrollment) is dict and binding == (
+        REVIEWED_WEB_BOOTSTRAP_BASE, policy.get("bridge"), enrollment.get("source"),
+        enrollment.get("tree"), policy.get("authority_digest"))
+
+
 def _bounded_candidate(policy_raw, parent_raw, companion_raw, attempt_raw, resolved_raw,
-                       receipt_raw, machine_id, now):
+                       receipt_raw, machine_id, now, *, reviewed_web_bootstrap=None):
     """Pure validation of the independently enrolled policy and existing L3 receipt.
 
     Not an execution or import grant. The artifact bytes and native slot must
@@ -1334,7 +1355,8 @@ def _bounded_candidate(policy_raw, parent_raw, companion_raw, attempt_raw, resol
                      and ((p["bridge"] == BOUNDED_BASELINE["source_commit"]) == (BOUNDED_BASELINE != ANCHOR)
                           or (BOUNDED_BASELINE["source_commit"] == RECOVERY_SOURCE
                               and BOUNDED_BASELINE != ANCHOR
-                              and _recovery_accepted()))
+                              and _recovery_accepted())
+                          or _reviewed_web_cold_binding(p, comp, reviewed_web_bootstrap))
                      and type(p["version"]) is str
                      and re.fullmatch(r"v0[.]2[.]0-rc[.][1-9][0-9]{0,8}", p["version"])
                      and int(p["version"].rsplit(".", 1)[1]) > _rc_number(BOUNDED_BASELINE)
@@ -1552,7 +1574,7 @@ def bounded_preflight():
         return report
 
 
-def _bounded_preflight_locked(helpers):
+def _bounded_preflight_locked(helpers, *, reviewed_web_bootstrap=None):
     """Return verified facts and a recheck of the actual enrolled authority.
 
     Only called while holding the existing outer rotation lock.
@@ -1573,7 +1595,8 @@ def _bounded_preflight_locked(helpers):
     _protected_dir(custody, private=True)
     receipt = custody / "receipt.json"
     receipt_raw = _bounded_raw(receipt)
-    candidate = _bounded_candidate(*raws, receipt_raw, machine, datetime.now(timezone.utc))
+    candidate = _bounded_candidate(*raws, receipt_raw, machine, datetime.now(timezone.utc),
+                                   reviewed_web_bootstrap=reviewed_web_bootstrap)
     _host(fixed)
     _image(fixed, BOUNDED_BASELINE, strict=True)
     cold = "stopped_epoch" in candidate
@@ -1601,7 +1624,8 @@ def _bounded_preflight_locked(helpers):
                          and _bounded_raw(receipt) == receipt_raw
                          and _bounded_raw(Path("/etc/machine-id"), mode=(0o444, 0o644), limit=64).decode("ascii").strip() == machine
                          and _bounded_candidate(*raws, receipt_raw, machine,
-                                                datetime.now(timezone.utc)) == candidate)
+                                                datetime.now(timezone.utc),
+                                                reviewed_web_bootstrap=reviewed_web_bootstrap) == candidate)
         if cold and stopped:
             _bounded_require(_bounded_cold_snapshot(fixed, candidate) == snapshot)
 

@@ -404,3 +404,70 @@ class ReviewedProductTests(unittest.TestCase):
                     self.assertFalse(output_file.exists())
             finally:
                 os.chdir(cwd)
+
+
+class ReviewedWebEdgeTests(unittest.TestCase):
+    def setUp(self):
+        self.rows = []
+        for path, (old, new) in guard.REVIEWED_WEB_EDGE.items():
+            self.rows += [f":100644 100644 {old} {new} M".encode(), path.encode()]
+        self.rows += [b""]
+
+    def test_exact_reviewed_web_bytes(self):
+        self.assertEqual(len(guard.REVIEWED_WEB_EDGE), 18)
+        guard.reviewed_web_delta(self.rows)
+
+    def test_missing_extra_or_privileged_edits_are_refused(self):
+        extra = [b":100644 100644 " + b"a"*40 + b" " + b"b"*40 + b" M",
+                 b"deploy/staging/anyflip-reusable-stage-adapter.py"]
+        changed = self.rows.copy()
+        changed[0] = changed[0][:-42] + b"a"*40 + b" M"
+        symlink = self.rows.copy()
+        symlink[0] = symlink[0].replace(b" 100644 ", b" 120000 ")
+        for rows in [self.rows[2:], self.rows[:-1] + extra + [b""], changed, symlink,
+                     self.rows[:-1] + self.rows[:2] + [b""]]:
+            with self.subTest(rows=rows[:2]), self.assertRaises(ValueError):
+                guard.reviewed_web_delta(rows)
+
+
+class ReviewedWebPublisherSequenceTests(ReviewedProductTests):
+    """Use actual Git ancestry/modes/trees, with a disposable GitHub review fixture."""
+
+    def test_exact_bootstrap_then_only_presentation_successor(self):
+        from unittest.mock import patch
+        self.git("reset", "--hard", self.anchor)
+        base = self.anchor
+        paths = ("frontend/src/App.svelte", "web/app.js")
+        self.write(paths[1], "before")
+        for path in guard.REVIEWED_WEB_BRIDGE_EDITS:
+            self.write(path.decode(), "previous tooling")
+        base = self.commit("review base")
+        for path in guard.REVIEWED_WEB_BRIDGE_EDITS:
+            self.write(path.decode(), "exact guarded bridge update")
+        self.anchor = self.commit("tooling bridge")
+        self.write(paths[0], "<p>Approved</p>")
+        self.write(paths[1], "approved exact UX edit")
+        self.source = self.commit("verified Web PR")
+        exact = {p: tuple(self.git("rev-parse", commit+":"+p).strip().decode()
+                         for commit in (base, self.source)) for p in paths}
+        bootstrap = self.source
+
+        def verify(**kwargs):
+            env, event, rows = self.fixture(**kwargs)
+            key = "/commits/"+bootstrap+"/pulls?per_page=100"
+            merged = rows[key][0]
+            merged["number"] = guard.REVIEWED_WEB_PR
+            rows["/pulls/"+str(guard.REVIEWED_WEB_PR)] = merged
+            return guard.validate(env, event, self.git, self.now, rows.__getitem__)
+
+        with patch.multiple(guard, REVIEWED_WEB_PARENT=base, REVIEWED_WEB_EDGE=exact):
+            self.assertEqual(verify(), "v0.2.0-rc.120")
+            self.write("frontend/src/app.css", ":root { color: green; }")
+            self.source = self.commit("second reviewed presentation change")
+            self.assertEqual(verify(), "v0.2.0-rc.121")
+            with self.assertRaises(ValueError):
+                verify(owner=7)
+            self.write(paths[1], "different unchecked executable edit")
+            self.source = self.commit("outside reviewed successor scope")
+            with self.assertRaises(ValueError):
+                verify()
