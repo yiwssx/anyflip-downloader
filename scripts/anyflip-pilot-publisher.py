@@ -139,6 +139,47 @@ WEB_PRESENTATION = {b"frontend/src/app.css", b"frontend/public/favicon.svg",
     b"frontend/public/logo.svg", b"web/readability.css", b"web/style.css", b"web/tokens.css"}
 REGULAR_EDIT = re.compile(rb":100644 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) M")
 
+# #170 was owner-reviewed and merged, but its first signed publication failed
+# before build (GitHub public metadata API 403); no candidate artifact exists.
+# Admit only its direct, separately reviewed publication repair. Do not count
+# the failed source as an accepted release or replay that workflow.
+PUBLICATION_FAILED_BASE = "0d018b4017687d99365062f0abaffcf12acba6f6"
+PUBLICATION_FAILED_SOURCE = "0d25430c60b5bc247b7a7401eb2cfdf8523640d4"
+PUBLICATION_FAILED_TREE = "5acaac26720a33e1a34eea01a97947316ee3cbc2"
+PUBLICATION_FAILED_RUN = 50996270033
+PUBLICATION_REPAIR_OLD = {
+    b".github/workflows/release.yml": "88f5b72a05129e7b4cd4f7abbe56627f00278393",
+    b"scripts/anyflip-pilot-publisher.py": "5c957417664eed5fea41eda633c4d43a3541724f",
+    b"tests/test_anyflip_pilot_publisher.py": "37793efb1b7b3d9203ffcbd6c63dcdbfa27aba86",
+}
+PUBLICATION_FAILED_CSS = ("1ef907fa002a3d7d9f91e19af7550adeef4eef60",
+                          "d570aa0427a0fac59ecedade94f1e4bc7404f6b3")
+
+
+def publication_repair(git, api, rows):
+    # Bind the failed source/parent/tree, product bytes, exact old tooling and
+    # independently recorded first-attempt failure with no published artifact.
+    need(git("rev-list", "--parents", "-n", "1", PUBLICATION_FAILED_SOURCE).split()
+         == [PUBLICATION_FAILED_SOURCE.encode(), PUBLICATION_FAILED_BASE.encode()])
+    need(git("rev-parse", PUBLICATION_FAILED_SOURCE+"^{tree}").strip().decode()
+         == PUBLICATION_FAILED_TREE)
+    delta = git("diff-tree", "--no-commit-id", "--raw", "-r", "-z", "--no-renames",
+                "--no-abbrev", PUBLICATION_FAILED_BASE, PUBLICATION_FAILED_SOURCE, "--").split(bytes(1))
+    need(regular_edits(delta) == {PATH: PUBLICATION_FAILED_CSS})
+    edits = regular_edits(rows)
+    need(set(edits) == set(PUBLICATION_REPAIR_OLD) and
+         all(edits[path][0] == old for path, old in PUBLICATION_REPAIR_OLD.items()))
+    path = "/actions/runs/" + str(PUBLICATION_FAILED_RUN)
+    run = api(path)
+    need(run["id"] == PUBLICATION_FAILED_RUN and run["workflow_id"] == 393061503
+         and run["head_sha"] == PUBLICATION_FAILED_SOURCE and run["head_branch"] == "main"
+         and run["event"] == "push" and run["run_attempt"] == 1
+         and run["status"] == "completed" and run["conclusion"] == "failure"
+         and all(run[k]["id"] == REPOSITORY_ID for k in ("repository", "head_repository")))
+    artifacts = api(path + "/artifacts?per_page=20")
+    need(artifacts["total_count"] == 0 and artifacts["artifacts"] == [])
+
+
 
 def regular_edits(rows):
     need(len(rows) >= 3 and len(rows) % 2 == 1 and rows[-1] == b"")
@@ -163,18 +204,24 @@ def reviewed_web_bridge(git, anchor):
 
 
 def api_get(path):
-    # Public pinned repository metadata only; no new token or permissions.
+    # Use the job-scoped existing GitHub Actions token for repository-limited
+    # read-only metadata; the token is never supplied to build or signing tools.
     from urllib.request import HTTPRedirectHandler, Request, build_opener
 
     class NoRedirect(HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             return None
 
+    token = os.environ.get("RCAT_PUBLISHER_READ_TOKEN", "")
+    need(bool(token) and not any(c.isspace() for c in token))
+    need(type(path) is str and path.startswith("/") and not path.startswith("//")
+         and ".." not in path and "\\" not in path)
     opener = build_opener(NoRedirect())
     with opener.open(Request("https://api.github.com/repos/" + REPOSITORY + path,
                              headers={"Accept": "application/vnd.github+json",
                                       "X-GitHub-Api-Version": "2022-11-28",
-                                      "User-Agent": "rcat-anyflip-exact-publication"}),
+                                      "User-Agent": "rcat-anyflip-exact-publication",
+                                       "Authorization": "Bearer " + token}),
                      timeout=12) as reply:
         data = reply.read(2097153)
     need(0 < len(data) <= 2097152)
@@ -186,6 +233,7 @@ def reviewed_main(anchor, base, source, start, now, git, api, *, product=False):
     need(all(OID.fullmatch(v) and v != "0"*40 for v in (anchor, base, source)))
     history = git("rev-list", "--reverse", "--parents", anchor+".."+source).splitlines()
     previous = anchor
+    repair_count = 0
     web_lane = product and git("rev-list", "--parents", "-n", "1", anchor).split() == [anchor.encode(), REVIEWED_WEB_PARENT.encode()]
     if web_lane:
         reviewed_web_bridge(git, anchor)
@@ -199,6 +247,10 @@ def reviewed_main(anchor, base, source, start, now, git, api, *, product=False):
         if web_lane:
             if previous == anchor:
                 reviewed_web_delta(rows)
+            elif previous == PUBLICATION_FAILED_SOURCE:
+                need(repair_count == 0)
+                publication_repair(git, api, rows)
+                repair_count += 1
             else:
                 need(set(regular_edits(rows)) <= WEB_PRESENTATION)
         elif product:
@@ -221,7 +273,7 @@ def reviewed_main(anchor, base, source, start, now, git, api, *, product=False):
         reviewed_merge(pins, child, start, now, git, api, number=number, current=source)
         previous = child
     need(history and history[-1].split() == [source.encode(), base.encode()])
-    return len(history)
+    return len(history) - repair_count
 
 
 def reviewed_merge(env, source, start, now, git, api, *, number=REVIEWED_PR, current=None):

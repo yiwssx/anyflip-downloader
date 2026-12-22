@@ -7,6 +7,8 @@ on:
     branches: [main]
     paths:
       - 'frontend/src/**'
+      # Exact forward publication repair only; publisher rejects unrelated tooling.
+      - '.github/workflows/release.yml'
       - 'web/app.js'
       - 'web/favicon.svg'
       - 'web/index.html'
@@ -57,6 +59,8 @@ jobs:
       startsWith(vars.RCAT_ANYFLIP_PILOT_BASE, 'reviewed-product:'))))
     permissions:
       contents: read
+      actions: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -68,6 +72,7 @@ jobs:
         id: approved
         if: github.event_name == 'push'
         env:
+          RCAT_PUBLISHER_READ_TOKEN: ${{ github.token }}
           PILOT_BASE: ${{ vars.RCAT_ANYFLIP_PILOT_BASE }}
           PILOT_REVIEWED_SOURCE: ${{ vars.RCAT_ANYFLIP_PILOT_EXACT_SOURCE }}
           PILOT_REVIEWED_PR_HEAD: ${{ vars.RCAT_ANYFLIP_PILOT_PR_HEAD }}
@@ -212,6 +217,8 @@ jobs:
     needs: candidate
     permissions:
       contents: read
+      actions: read
+      pull-requests: read
       id-token: write
       attestations: write
     runs-on: ubuntu-latest
@@ -225,6 +232,7 @@ jobs:
         id: approved
         if: github.event_name == 'push'
         env:
+          RCAT_PUBLISHER_READ_TOKEN: ${{ github.token }}
           PILOT_BASE: ${{ vars.RCAT_ANYFLIP_PILOT_BASE }}
           PILOT_REVIEWED_SOURCE: ${{ vars.RCAT_ANYFLIP_PILOT_EXACT_SOURCE }}
           PILOT_REVIEWED_PR_HEAD: ${{ vars.RCAT_ANYFLIP_PILOT_PR_HEAD }}
