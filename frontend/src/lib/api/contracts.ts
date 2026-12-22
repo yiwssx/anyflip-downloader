@@ -22,12 +22,12 @@ export interface CreateJobInput {
 export type BatchJobInput = Omit<CreateJobInput,"title">;
 
 export const STAGE_LABEL: Record<JobStage,string> = {
-  queued: "อยู่ในคิว",
-  preparing: "เตรียมข้อมูล",
-  downloading: "ดาวน์โหลดภาพ",
-  converting: "สร้าง PDF",
-  completed: "สำเร็จ",
-  failed: "ไม่สำเร็จ",
+  queued: "รอเริ่ม",
+  preparing: "กำลังเตรียมหนังสือ",
+  downloading: "กำลังดาวน์โหลด",
+  converting: "กำลังสร้าง PDF",
+  completed: "พร้อมดาวน์โหลด PDF",
+  failed: "ดาวน์โหลดไม่สำเร็จ",
   cancelled: "ยกเลิกแล้ว",
 };
 export const ACTIVE_STAGES: JobStage[] = ["queued","preparing","downloading","converting"];

@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { Button } from "$lib/components/ui/button";
   import { Card } from "$lib/components/ui/card";
-  import { JobsClient, ApiFailure } from "$lib/api/client";
+  import { JobsClient, safeRequestError } from "$lib/api/client";
   import {
     ACTIVE_STAGES, STAGE_LABEL, TERMINAL_STAGES,
     type AuthMode, type Job, type SessionUser,
@@ -11,17 +11,17 @@
   import AdminPanel from "$lib/admin/AdminPanel.svelte";
   import {
     ArrowDownToLine, CheckCircle2, ChevronRight, Clock3,
-    FileText, History, Info, LayoutDashboard, LogOut,
+    FileText, History, LayoutDashboard, LogOut,
     Moon, PanelLeftClose, PanelLeftOpen, RefreshCw,
     Settings2, ShieldCheck, Sun, XCircle, ShieldCog,
   } from "@lucide/svelte";
 
   type View = "overview" | "download" | "history" | "appearance" | "admin";
-  const mode: AuthMode = document.documentElement.dataset.authMode === "google" ? "google" : "token";
+  const mode: AuthMode = document.documentElement.dataset.authMode === "token" ? "token" : "google";
   const sections: {key: View;title:string}[] = [
     {key:"overview", title:"ภาพรวม"},
     {key:"download", title:"ดาวน์โหลด"},
-    {key:"history", title:"ประวัติงาน"},
+    {key:"history", title:"ประวัติการดาวน์โหลด"},
     {key:"appearance", title:"การแสดงผล"},
   ];
   let view = $state<View>("overview");
@@ -100,24 +100,10 @@
       if(user) await workspace.loadHistory();
     }catch(err) {
       user = null;
-      authError = err instanceof Error ? err.message : "ไม่สามารถตรวจสอบการเข้าสู่ระบบได้";
+      authError = safeRequestError(err);
     }finally {
       checking = false;
     }
-  }
-  function persistToken():boolean {
-    if(token.trim().length < 16){
-      authError = "กรุณากรอก Access Token ที่ผู้ดูแลระบบกำหนด";
-      return false;
-    }
-    try { sessionStorage.setItem("anyflip-access-token", token.trim()); } catch {}
-    authError = "";
-    return true;
-  }
-  function submitToken():void {
-    if(!persistToken())return;
-    workspace.stop();
-    void workspace.loadHistory();
   }
   async function logout():Promise<void> {
     try {
@@ -127,7 +113,7 @@
       scrubOwnerInputs();
       workspace.stop();
     }catch(err) {
-      authError = err instanceof Error ? err.message : "ออกจากระบบไม่สำเร็จ";
+      authError = safeRequestError(err);
     }
   }
   function toggleTheme():void {
@@ -147,7 +133,7 @@
     if(next === "history" && authorized) void workspace.loadHistory();
   }
   async function createSingle():Promise<void> {
-    if(!authorized || (mode==="token" && !persistToken()))return;
+    if(!authorized)return;
     await workspace.createJob({
       url:bookURL.trim(),
       title:bookTitle.trim(),
@@ -156,7 +142,7 @@
     });
   }
   async function createBatch():Promise<void> {
-    if(!authorized || (mode==="token" && !persistToken()))return;
+    if(!authorized)return;
     await workspace.createBatch(batchLines.map(url=>({url,threads,bestQuality})));
   }
   function viewJob(job:Job):void {
@@ -184,20 +170,20 @@
           <div class="size-20 rounded-2xl bg-white p-1 shadow-lg"><img src="/logo.svg" alt="RCAT AnyFlip Downloader" class="rcat-brand-mark rcat-brand-mark--login" width="80" height="80" /></div>
           <p class="text-xs font-bold uppercase tracking-widest text-white/80">RCAT DIGITAL SERVICES</p>
           <h1 class="text-3xl font-bold tracking-tight">AnyFlip Downloader</h1>
-          <p class="rcat-hero-copy max-w-md leading-relaxed">ดาวน์โหลดและติดตามเอกสารที่ได้รับอนุญาต ด้วยพื้นที่ทำงานส่วนตัวของวิทยาลัย</p>
-          <p class="text-sm text-white/85">สร้าง Image-based PDF ไม่ใช่ไฟล์ PDF ต้นฉบับ</p>
+          <p class="rcat-hero-copy max-w-md leading-relaxed">ดาวน์โหลดหนังสือจาก AnyFlip เป็น PDF</p>
+
         </div>
         <div class="flex flex-col justify-center space-y-5 p-8 sm:p-12">
           <p class="text-xs font-bold tracking-widest text-primary">GOOGLE WORKSPACE</p>
           <h2 class="text-3xl font-bold tracking-tight">ยินดีต้อนรับ</h2>
-          <p class="text-sm leading-relaxed text-muted-foreground">ใช้บัญชี Google Workspace ของวิทยาลัยเพื่อเข้าสู่ระบบ</p>
+          <p class="text-sm leading-relaxed text-muted-foreground">ใช้บัญชี Google ของวิทยาลัย (@rcat.ac.th)</p>
           {#if checking}
-            <p role="status" class="text-sm text-muted-foreground">กำลังตรวจสอบสถานะบัญชี...</p>
+            <p role="status" class="text-sm text-muted-foreground">กำลังเข้าสู่ระบบ…</p>
           {:else}
             <a href="/auth/google" class="inline-flex min-h-12 items-center justify-center rounded-xl bg-primary px-5 text-base font-semibold text-primary-foreground hover:opacity-90">เข้าสู่ระบบด้วย Google <ChevronRight size={18} class="ml-2" aria-hidden="true" /></a>
           {/if}
           {#if authError}<p role="alert" class="rounded-xl bg-secondary p-3 text-sm text-destructive">{authError}</p>{/if}
-          <div class="flex items-start gap-2 rounded-xl bg-secondary p-4 text-sm text-muted-foreground"><ShieldCheck size={19} class="shrink-0 text-primary" aria-hidden="true" /> อนุญาตเฉพาะบัญชี Google Workspace ที่ผ่านการตรวจสอบโดยเซิร์ฟเวอร์ (@rcat.ac.th)</div>
+
         </div>
       </Card>
     </main>
@@ -229,7 +215,7 @@
           <div class="mt-auto rounded-2xl border border-border bg-background p-4 text-xs leading-relaxed text-muted-foreground">
             <ShieldCheck size={22} class="mb-2 text-primary" aria-hidden="true" />
             <strong class="block text-sm text-foreground">ใช้อย่างถูกสิทธิ์</strong>
-            ใช้กับเอกสารที่ได้รับอนุญาตเท่านั้น ไม่ข้าม DRM หรือข้อจำกัดของผู้เผยแพร่
+            ดาวน์โหลดเฉพาะหนังสือที่คุณมีสิทธิ์ดาวน์โหลด
           </div>
         {/if}
       </aside>
@@ -252,35 +238,25 @@
 
         <main id="main" tabindex="-1" class="mx-auto w-full max-w-[1200px] space-y-6 px-5 py-7 sm:px-8 lg:px-12 lg:py-9">
           {#if view!=="admin"}
-          <div><p class="mb-1 text-sm font-medium text-muted-foreground">พื้นที่ทำงาน</p><h2 class="text-2xl font-bold tracking-tight sm:text-3xl">{navSections.find(s=>s.key===view)?.title}</h2></div>
+          <div><h2 class="text-2xl font-bold tracking-tight sm:text-3xl">{navSections.find(s=>s.key===view)?.title}</h2></div>
           {/if}
 
-          {#if mode==="token"}
-            <Card class="space-y-3 p-5 sm:p-6">
-              <label for="token" class="block text-sm font-semibold">Access Token สำหรับระบบ LAN เดิม</label>
-              <div class="flex flex-col gap-3 sm:flex-row">
-                <input id="token" type="password" autocomplete="off" spellcheck="false" bind:value={token} placeholder="กรอกรหัสจากผู้ดูแลระบบ" class="min-h-12 min-w-0 flex-1 rounded-xl border border-input bg-background px-4 text-sm" />
-                <Button onclick={submitToken} disabled={!tokenReady}>เชื่อมต่อ</Button>
-              </div>
-              <p class="text-xs text-muted-foreground">เก็บเฉพาะ Session ของเบราว์เซอร์ ไม่ใช้บัญชี Google ในโหมดนี้</p>
-              {#if authError}<p role="alert" class="text-sm text-destructive">{authError}</p>{/if}
-            </Card>
-          {/if}
+
 
           {#if view==="overview"}
             <Card class="rcat-hero relative overflow-hidden border-none p-6 text-white shadow-lg sm:p-8">
               <p class="mb-3 text-xs font-bold uppercase tracking-widest text-white/80">RCAT DOWNLOAD CENTER</p>
-              <h3 class="text-2xl font-bold tracking-tight sm:text-3xl">จัดการเอกสาร ได้ง่ายในที่เดียว</h3>
-              <p class="rcat-hero-copy mt-3 text-sm leading-relaxed">ติดตามงานและดาวน์โหลดไฟล์ PDF ในพื้นที่ทำงานเดียว</p>
-              <div class="mt-6"><Button variant="secondary" onclick={()=>selectView("download")}>สร้างงานดาวน์โหลด <ChevronRight size={18} aria-hidden="true" /></Button></div>
+              <h3 class="text-2xl font-bold tracking-tight sm:text-3xl">ดาวน์โหลดหนังสือจาก AnyFlip</h3>
+              <p class="rcat-hero-copy mt-3 text-sm leading-relaxed">วางลิงก์หนังสือ แล้วดาวน์โหลดเป็น PDF</p>
+              <div class="mt-6"><Button variant="secondary" onclick={()=>selectView("download")}>ดาวน์โหลดหนังสือ <ChevronRight size={18} aria-hidden="true" /></Button></div>
             </Card>
             <section aria-label="สรุปงานดาวน์โหลด" class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              <Card class="flex items-center gap-4 p-5"><FileText size={25} class="text-primary" aria-hidden="true" /><div><p class="text-sm text-muted-foreground">งานทั้งหมด</p><p class="text-3xl font-bold">{authorized ? workspace.total : "—"}</p></div></Card>
-              <Card class="flex items-center gap-4 p-5"><Clock3 size={25} class="text-primary" aria-hidden="true" /><div><p class="text-sm text-muted-foreground">กำลังทำงาน</p><p class="text-3xl font-bold">{authorized ? workspace.active : "—"}</p></div></Card>
-              <Card class="flex items-center gap-4 p-5"><CheckCircle2 size={25} class="text-success" aria-hidden="true" /><div><p class="text-sm text-muted-foreground">เสร็จสมบูรณ์</p><p class="text-3xl font-bold">{authorized ? workspace.completed : "—"}</p></div></Card>
+              <Card class="flex items-center gap-4 p-5"><FileText size={25} class="text-primary" aria-hidden="true" /><div><p class="text-sm text-muted-foreground">รายการทั้งหมด</p><p class="text-3xl font-bold">{authorized ? workspace.total : "—"}</p></div></Card>
+              <Card class="flex items-center gap-4 p-5"><Clock3 size={25} class="text-primary" aria-hidden="true" /><div><p class="text-sm text-muted-foreground">กำลังดาวน์โหลด</p><p class="text-3xl font-bold">{authorized ? workspace.active : "—"}</p></div></Card>
+              <Card class="flex items-center gap-4 p-5"><CheckCircle2 size={25} class="text-success" aria-hidden="true" /><div><p class="text-sm text-muted-foreground">ดาวน์โหลดสำเร็จ</p><p class="text-3xl font-bold">{authorized ? workspace.completed : "—"}</p></div></Card>
             </section>
             <Card class="space-y-4 p-6">
-              <div class="flex items-center justify-between gap-3"><h3 class="text-lg font-semibold">งานล่าสุด</h3><Button variant="ghost" onclick={()=>selectView("history")}>ดูประวัติ <ChevronRight size={17} aria-hidden="true" /></Button></div>
+              <div class="flex items-center justify-between gap-3"><h3 class="text-lg font-semibold">รายการล่าสุด</h3><Button variant="ghost" onclick={()=>selectView("history")}>ดูประวัติ <ChevronRight size={17} aria-hidden="true" /></Button></div>
               {#if workspace.jobs.length}
                 {#each workspace.jobs.slice(0,3) as job (job.id)}
                   <div class="flex items-center justify-between gap-3 border-t border-border pt-3">
@@ -290,29 +266,30 @@
                   </div>
                 {/each}
               {:else}
-                <p class="rounded-xl bg-secondary p-5 text-sm text-muted-foreground">{authorized ? "ยังไม่มีประวัติงาน" : "เข้าสู่ระบบเพื่อดูข้อมูลการดาวน์โหลด"}</p>
+                <p class="rounded-xl bg-secondary p-5 text-sm text-muted-foreground">{authorized ? "ยังไม่มีประวัติการดาวน์โหลด" : "เข้าสู่ระบบเพื่อดูข้อมูลการดาวน์โหลด"}</p>
               {/if}
             </Card>
           {:else if view==="download"}
             <Card class="max-w-3xl space-y-5 p-6 sm:p-8">
-              <div><h3 class="text-xl font-semibold">สร้างงานดาวน์โหลด</h3><p class="mt-2 text-sm text-muted-foreground">ระบุลิงก์เอกสาร AnyFlip ที่ได้รับอนุญาต</p></div>
+              <div><h3 class="text-xl font-semibold">ดาวน์โหลดหนังสือ</h3><p class="mt-2 text-sm text-muted-foreground">คัดลอกลิงก์จากหน้าที่เปิดอ่านหนังสือใน AnyFlip แล้ววางด้านล่าง</p></div>
               <form class="space-y-4" onsubmit={(event)=>{event.preventDefault();void createSingle();}}>
                 <div class="space-y-2"><label for="bookURL" class="block text-sm font-semibold">ลิงก์หนังสือ AnyFlip</label><input id="bookURL" type="url" required autocomplete="url" spellcheck="false" bind:value={bookURL} placeholder="https://anyflip.com/publisher/book" disabled={!authorized} class="min-h-12 w-full rounded-xl border border-input bg-background px-4 text-sm disabled:opacity-60" /></div>
                 <div class="grid gap-4 sm:grid-cols-[1fr_170px]">
                   <div class="space-y-2"><label for="bookTitle" class="block text-sm font-semibold">ชื่อไฟล์ PDF (ไม่บังคับ)</label><input id="bookTitle" maxlength="110" bind:value={bookTitle} disabled={!authorized} class="min-h-12 w-full rounded-xl border border-input bg-background px-4 text-sm disabled:opacity-60" /></div>
-                  <div class="space-y-2"><label for="threads" class="block text-sm font-semibold">ดาวน์โหลดพร้อมกัน</label><select id="threads" bind:value={threads} disabled={!authorized} class="min-h-12 w-full rounded-xl border border-input bg-background px-3 text-sm disabled:opacity-60"><option value={1}>1 หน้า</option><option value={2}>2 หน้า</option><option value={3}>3 หน้า</option><option value={4}>4 หน้า</option><option value={6}>6 หน้า</option><option value={8}>8 หน้า</option></select></div>
+                  <div class="space-y-2"><label for="threads" class="block text-sm font-semibold">จำนวนหน้าที่ดาวน์โหลดพร้อมกัน</label><select id="threads" bind:value={threads} disabled={!authorized} class="min-h-12 w-full rounded-xl border border-input bg-background px-3 text-sm disabled:opacity-60"><option value={1}>1 หน้า</option><option value={2}>2 หน้า</option><option value={3}>3 หน้า</option><option value={4}>4 หน้า</option><option value={6}>6 หน้า</option><option value={8}>8 หน้า</option></select></div>
                 </div>
-                <label class="flex min-h-12 cursor-pointer items-center gap-3 rounded-xl bg-secondary px-4 py-3"><input type="checkbox" bind:checked={bestQuality} disabled={!authorized} class="size-5 accent-primary" /><span class="text-sm">ใช้ภาพความละเอียดสูงสุด (อาจใช้เวลาเพิ่ม)</span></label>
-                <Button type="submit" disabled={!authorized || workspace.creating || workspace.polling || !bookURL.trim()}>{workspace.creating ? "กำลังส่งงาน..." : "เริ่มดาวน์โหลด"} <ArrowDownToLine size={17} aria-hidden="true" /></Button>
+                <label class="flex min-h-12 cursor-pointer items-center gap-3 rounded-xl bg-secondary px-4 py-3"><input type="checkbox" bind:checked={bestQuality} disabled={!authorized} class="size-5 accent-primary" /><span class="text-sm">ใช้ภาพคมชัดที่สุด (อาจดาวน์โหลดนานขึ้น)</span></label>
+                <Button type="submit" disabled={!authorized || workspace.creating || workspace.polling || !bookURL.trim()}>{workspace.creating ? "กำลังเริ่มดาวน์โหลด…" : "เริ่มดาวน์โหลด"} <ArrowDownToLine size={17} aria-hidden="true" /></Button>
+                <p class="text-sm text-muted-foreground">ดาวน์โหลดเฉพาะหนังสือที่คุณมีสิทธิ์ดาวน์โหลด ไฟล์ PDF ที่ได้เปิดอ่านได้ แต่เลือกหรือค้นหาข้อความไม่ได้</p>
                 {#if workspace.formError}<p role="alert" class="text-sm text-destructive">{workspace.formError}</p>{/if}
               </form>
             </Card>
 
             {#if workspace.selectedId}
               <Card class="max-w-3xl space-y-4 p-6 sm:p-8">
-                <div class="flex flex-wrap items-center justify-between gap-3"><h3 class="text-xl font-semibold">สถานะการดาวน์โหลด</h3><span class="rounded-full bg-secondary px-3 py-1.5 text-sm font-medium">{workspace.selectedJob ? STAGE_LABEL[workspace.selectedJob.stage] : "กำลังตรวจสอบ..."}</span></div>
-                <p class="break-all font-mono text-xs text-muted-foreground">Job ID: {workspace.selectedId}</p>
-                <div role="status" aria-live="polite" class="text-sm text-muted-foreground">{workspace.selectedJob ? (selectedTerminal ? "งานสิ้นสุดสถานะแล้ว" : "ระบบกำลังประมวลผล: "+STAGE_LABEL[workspace.selectedJob.stage]) : "กำลังโหลดสถานะงาน"}</div>
+                <div class="flex flex-wrap items-center justify-between gap-3"><h3 class="text-xl font-semibold">สถานะการดาวน์โหลด</h3><span class="rounded-full bg-secondary px-3 py-1.5 text-sm font-medium">{workspace.selectedJob ? STAGE_LABEL[workspace.selectedJob.stage] : "กำลังโหลดความคืบหน้า…"}</span></div>
+                <p class="break-all font-mono text-xs text-muted-foreground">รหัสรายการ: {workspace.selectedId}</p>
+                <div role="status" aria-live="polite" class="text-sm text-muted-foreground">{workspace.selectedJob ? (workspace.selectedJob.stage === "downloading" && workspace.selectedJob.total > 0 ? `กำลังดาวน์โหลด ${workspace.selectedJob.completed} จาก ${workspace.selectedJob.total} หน้า` : STAGE_LABEL[workspace.selectedJob.stage]) : "กำลังโหลดความคืบหน้า…"}</div>
                 <progress max="100" value={workspace.progress} aria-label="ความคืบหน้าการดาวน์โหลด" class="h-3 w-full overflow-hidden rounded-full accent-primary"></progress>
                 <div class="flex items-center justify-between text-sm text-muted-foreground"><span>{workspace.selectedJob?.completed ?? 0} / {workspace.selectedJob?.total ?? 0} หน้า</span><strong class="text-foreground">{workspace.progress}%</strong></div>
                 <div class="flex flex-wrap gap-3">
@@ -320,7 +297,7 @@
                     <Button variant="destructive" disabled={workspace.cancelling} onclick={()=>void workspace.cancelSelected()}><XCircle size={17} aria-hidden="true" /> ยกเลิกงาน</Button>
                   {/if}
                   {#if workspace.selectedJob?.downloadReady && !workspace.selectedJob.archived}
-                    <Button disabled={workspace.downloading} onclick={()=>void workspace.downloadSelected()}><ArrowDownToLine size={17} aria-hidden="true" /> ดาวน์โหลด Image-based PDF</Button>
+                    <Button disabled={workspace.downloading} onclick={()=>void workspace.downloadSelected()}><ArrowDownToLine size={17} aria-hidden="true" /> ดาวน์โหลด PDF</Button>
                   {/if}
                 </div>
                 {#if workspace.jobError}<p role="alert" class="text-sm text-destructive">{workspace.jobError}</p>{/if}
@@ -328,20 +305,20 @@
             {/if}
 
             <details class="max-w-3xl overflow-hidden rounded-2xl border border-border bg-card">
-              <summary class="flex min-h-14 cursor-pointer items-center gap-3 p-5 font-semibold">ดาวน์โหลดหลายรายการ <span class="ml-auto text-xs font-normal text-muted-foreground">เปิด / ปิดส่วนนี้</span></summary>
+              <summary class="flex min-h-14 cursor-pointer items-center gap-3 p-5 font-semibold">ดาวน์โหลดหลายเล่ม</summary>
               <div class="space-y-4 border-t border-border p-5 sm:p-6">
-                <label for="batchURLs" class="block text-sm font-semibold">วาง URL ทีละบรรทัด สูงสุด 8 รายการ</label>
+                <label for="batchURLs" class="block text-sm font-semibold">วางลิงก์หนังสือบรรทัดละ 1 ลิงก์ สูงสุด 8 ลิงก์</label>
                 <textarea id="batchURLs" rows="5" bind:value={batchURLs} disabled={!authorized} placeholder="https://anyflip.com/publisher/book-one&#10;https://anyflip.com/publisher/book-two" class="min-h-32 w-full rounded-xl border border-input bg-background p-4 text-sm disabled:opacity-60"></textarea>
-                <div class="flex flex-wrap items-center justify-between gap-3"><span class="text-sm text-muted-foreground">{batchLines.length} / 8 รายการ</span><Button variant="secondary" disabled={!authorized || workspace.batching || batchLines.length<1 || batchLines.length>8} onclick={()=>void createBatch()}>เพิ่มรายการเข้าคิว</Button></div>
+                <div class="flex flex-wrap items-center justify-between gap-3"><span class="text-sm text-muted-foreground">{batchLines.length} / 8 รายการ</span><Button variant="secondary" disabled={!authorized || workspace.batching || batchLines.length<1 || batchLines.length>8} onclick={()=>void createBatch()}>เริ่มดาวน์โหลดหลายเล่ม</Button></div>
                 {#if workspace.batchError}<p role="alert" class="text-sm text-destructive">{workspace.batchError}</p>{/if}
               </div>
             </details>
           {:else if view==="history"}
             <Card class="space-y-5 p-6 sm:p-8">
-              <div class="flex flex-wrap items-center justify-between gap-3"><div><h3 class="text-xl font-semibold">ประวัติการดาวน์โหลด</h3><p class="mt-1 text-sm text-muted-foreground">แสดงเฉพาะงานที่เซิร์ฟเวอร์อนุญาตให้บัญชีนี้เข้าถึง</p></div><Button variant="secondary" disabled={!authorized || workspace.historyLoading} onclick={()=>void workspace.loadHistory()}><RefreshCw size={17} aria-hidden="true" /> รีเฟรช</Button></div>
+              <div class="flex flex-wrap items-center justify-between gap-3"><div><h3 class="text-xl font-semibold">ประวัติการดาวน์โหลด</h3><p class="mt-1 text-sm text-muted-foreground">แสดงรายการดาวน์โหลดของคุณ</p></div><Button variant="secondary" disabled={!authorized || workspace.historyLoading} onclick={()=>void workspace.loadHistory()}><RefreshCw size={17} aria-hidden="true" /> รีเฟรช</Button></div>
               <div class="grid gap-3 sm:grid-cols-[1fr_170px]">
-                <label class="space-y-2 text-sm"><span class="font-semibold">ค้นหารหัสงาน</span><input type="search" bind:value={historySearch} placeholder="Job ID" class="min-h-11 w-full rounded-xl border border-input bg-background px-4" /></label>
-                <label class="space-y-2 text-sm"><span class="font-semibold">สถานะ</span><select bind:value={historyFilter} class="min-h-11 w-full rounded-xl border border-input bg-background px-3"><option value="all">ทั้งหมด</option><option value="active">กำลังทำงาน</option><option value="completed">สำเร็จ</option><option value="failed">ไม่สำเร็จ</option><option value="cancelled">ยกเลิกแล้ว</option></select></label>
+                <label class="space-y-2 text-sm"><span class="font-semibold">ค้นหารหัสงาน</span><input type="search" bind:value={historySearch} placeholder="กรอกรหัสรายการ" class="min-h-11 w-full rounded-xl border border-input bg-background px-4" /></label>
+                <label class="space-y-2 text-sm"><span class="font-semibold">สถานะ</span><select bind:value={historyFilter} class="min-h-11 w-full rounded-xl border border-input bg-background px-3"><option value="all">ทั้งหมด</option><option value="active">กำลังดาวน์โหลด</option><option value="completed">สำเร็จ</option><option value="failed">ไม่สำเร็จ</option><option value="cancelled">ยกเลิกแล้ว</option></select></label>
               </div>
               {#if workspace.historyError}<p role="alert" class="text-sm text-destructive">{workspace.historyError}</p>{/if}
               {#if filteredJobs.length}
@@ -359,7 +336,7 @@
                   {/each}
                 </div>
               {:else}
-                <div class="grid min-h-48 place-items-center rounded-xl border border-dashed border-border p-6 text-center"><div><History size={28} class="mx-auto mb-3 text-muted-foreground" aria-hidden="true" /><p class="text-sm font-medium">{!authorized ? "เข้าสู่ระบบเพื่อดูประวัติ" : workspace.jobs.length ? "ไม่พบรายการที่ตรงกับการค้นหา" : "ยังไม่มีประวัติงาน"}</p></div></div>
+                <div class="grid min-h-48 place-items-center rounded-xl border border-dashed border-border p-6 text-center"><div><History size={28} class="mx-auto mb-3 text-muted-foreground" aria-hidden="true" /><p class="text-sm font-medium">{!authorized ? "เข้าสู่ระบบเพื่อดูประวัติ" : workspace.jobs.length ? "ไม่พบรายการที่ตรงกับการค้นหา" : "ยังไม่มีประวัติการดาวน์โหลด"}</p></div></div>
               {/if}
             </Card>
           {:else if view==="admin" && user && (user.role==="admin"||user.role==="super_admin")}
@@ -367,11 +344,10 @@
           {:else}
             <Card class="max-w-3xl space-y-5 p-6 sm:p-8">
               <h3 class="text-xl font-semibold">รูปแบบการแสดงผล</h3>
-              <p class="text-sm text-muted-foreground">Semantic Colors และระบบตัวอักษรที่อ่านง่ายทั้ง Light และ Dark</p>
+              <p class="text-sm text-muted-foreground">เลือกโหมดสว่างหรือมืดจากปุ่มรูปดวงอาทิตย์หรือดวงจันทร์</p>
               <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border p-4"><span class="font-semibold">ธีมแอป</span><Button variant="outline" onclick={toggleTheme}>{#if isDark}<Sun size={18} aria-hidden="true" /> โหมดสว่าง{:else}<Moon size={18} aria-hidden="true" /> โหมดมืด{/if}</Button></div>
             </Card>
           {/if}
-          <p class="flex items-start gap-2 text-xs leading-relaxed text-muted-foreground"><Info size={17} class="shrink-0" aria-hidden="true" /> Svelte Frontend Candidate · การยืนยันตัวตนและสิทธิ์ดาวน์โหลดเป็นความรับผิดชอบของ Go Backend · ยังไม่ถูกเปิดใช้ใน Production</p>
         </main>
       </div>
     </div>

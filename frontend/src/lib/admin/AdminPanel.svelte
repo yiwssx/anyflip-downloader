@@ -3,6 +3,7 @@
   import { Card } from "$lib/components/ui/card";
   import { Button } from "$lib/components/ui/button";
   import { AdminClient } from "./client";
+  import { ApiFailure } from "../api/client";
   import {
     CANCEL_REASONS, ROLE_NAMES, dateText, gib,
     type AdminSummary, type AdminJob, type AdminUser, type AdminAudit,
@@ -52,7 +53,11 @@
     return ()=>{alive=false;pending=null;dialog?.close();};
   });
   function message(err:unknown):string {
-    return err instanceof Error ? err.message:"คำขอไม่สำเร็จ";
+    if (err instanceof ApiFailure) {
+      if(err.status===409 || err.status===428)return "รายการนี้ถูกเปลี่ยนแปลงแล้ว กรุณารีเฟรชก่อนดำเนินการอีกครั้ง";
+      if(err.status===429)return "ดำเนินการบ่อยเกินไป กรุณาลองอีกครั้งภายหลัง";
+    }
+    return "ทำรายการไม่สำเร็จ ลองใหม่อีกครั้ง หากยังไม่ได้ ให้แจ้งผู้ดูแล";
   }
   async function refreshAll():Promise<void> {
     if(loading)return;
@@ -151,7 +156,7 @@
     <div>
       <p class="text-xs font-bold uppercase tracking-widest text-accent-foreground">INSTITUTION ADMINISTRATION</p>
       <h2 id="adminTitle" class="mt-1 text-2xl font-bold tracking-tight sm:text-3xl">ศูนย์จัดการระบบ</h2>
-      <p class="mt-2 text-sm text-muted-foreground">{ROLE_NAMES[viewer.role]} · ข้อมูลและสิทธิ์ตรวจสอบโดย Go Backend</p>
+      <p class="mt-2 text-sm text-muted-foreground">{ROLE_NAMES[viewer.role]}</p>
     </div>
     <Button variant="secondary" disabled={loading} aria-busy={loading} onclick={()=>void refreshAll()}>
       <RefreshCw size={18} aria-hidden="true" /> {loading ? "กำลังโหลด..." : "รีเฟรช"}
@@ -227,7 +232,7 @@
                   </td>
                   <td class="px-4 py-3 font-mono text-xs" title={job.id}>{job.id.slice(0,12)}</td>
                   <td class="px-4 py-3 font-mono text-xs" title={job.owner}>{job.owner?job.owner.slice(0,12)+"…":"งานเดิม"}</td>
-                  <td class="px-4 py-3">{STAGE_LABEL[job.stage]}{job.errorCode?" · "+job.errorCode:""}</td>
+                  <td class="px-4 py-3">{STAGE_LABEL[job.stage]}</td>
                   <td class="px-4 py-3 tabular-nums">{job.completed}/{job.total}</td>
                   <td class="px-4 py-3 whitespace-nowrap">{dateText(job.created)}</td>
                 </tr>
@@ -245,7 +250,7 @@
     {:else if tab==="users"}
       <section aria-label="บัญชีและบทบาท" class="mt-6 space-y-4">
         <div><h3 class="text-lg font-semibold">บัญชี Google Workspace</h3><p class="mt-1 text-sm text-muted-foreground">{mayEditRole?"ผู้ดูแลสูงสุดสามารถเปลี่ยนบทบาทของผู้อื่นได้":"ผู้ดูแลระบบมีสิทธิ์อ่านรายชื่อ แต่ไม่สามารถเปลี่ยนบทบาท"}</p></div>
-        <label class="block max-w-lg space-y-2 text-sm"><span class="font-semibold">ค้นหาบัญชี</span><input type="search" bind:value={userSearch} placeholder="อีเมล / Identity Reference" class="min-h-11 w-full rounded-xl border border-input bg-background px-4" /></label>
+        <label class="block max-w-lg space-y-2 text-sm"><span class="font-semibold">ค้นหาบัญชี</span><input type="search" bind:value={userSearch} placeholder="ค้นหาด้วยอีเมลหรือรหัสบัญชี" class="min-h-11 w-full rounded-xl border border-input bg-background px-4" /></label>
         <div tabindex="0" role="region" aria-label="ตารางบัญชีผู้ใช้" class="max-w-full overflow-x-auto rounded-xl border border-border">
           <table class="w-full min-w-[660px] border-collapse text-left text-sm">
             <thead><tr class="bg-secondary"><th class="px-4 py-3">บัญชี</th><th class="px-4 py-3">บทบาท</th><th class="px-4 py-3">เข้าสู่ระบบล่าสุด</th><th class="px-4 py-3">จัดการ</th></tr></thead>

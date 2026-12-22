@@ -4,8 +4,20 @@
   'use strict';
   function start({ request, canLoadHistory = () => true, beforeBatch = async () => {}, beforeCreate = async () => {} }) {
 
+  function displayError(err) {
+    if (err instanceof TypeError) return 'เชื่อมต่อไม่ได้ ตรวจอินเทอร์เน็ตแล้วลองอีกครั้ง';
+    const message = err && err.message;
+    return [
+      'กรุณาเข้าสู่ระบบอีกครั้ง',
+      'กรุณาเข้าสู่ระบบด้วย Google อีกครั้ง',
+      'บัญชีนี้ไม่มีสิทธิ์ใช้งาน กรุณาติดต่อผู้ดูแลระบบ',
+      'มีคนดาวน์โหลดพร้อมกันมาก กรุณาลองใหม่อีกสักครู่',
+      'ต้องมีลิงก์ตั้งแต่ 1 ถึง 8 รายการ',
+      'ลิงก์นี้ไม่ใช่ลิงก์หนังสือ AnyFlip ลองคัดลอกจากหน้าที่เปิดอ่านหนังสืออีกครั้ง',
+    ].includes(message) ? message : 'ทำรายการไม่สำเร็จ ลองใหม่อีกครั้ง หากยังไม่ได้ ให้แจ้งผู้ดูแลพร้อมรหัสรายการ (ถ้ามี)';
+  }
   const $ = id => document.getElementById(id);
-  const labels = {queued:'อยู่ในคิว',preparing:'เตรียมข้อมูล',downloading:'ดาวน์โหลดภาพ',converting:'สร้าง PDF',completed:'สำเร็จ',failed:'ไม่สำเร็จ',cancelled:'ยกเลิกแล้ว'};
+  const labels = {queued:'รอเริ่ม',preparing:'กำลังเตรียมหนังสือ',downloading:'กำลังดาวน์โหลด',converting:'กำลังสร้าง PDF',completed:'พร้อมดาวน์โหลด PDF',failed:'ดาวน์โหลดไม่สำเร็จ',cancelled:'ยกเลิกแล้ว'};
   let currentJob = null, pollTimer = null, pollController = null;
   let generation = 0, activeRefresh = null, failures = 0, historySnapshot = [];
   const error = (el, message) => { el.textContent=message; el.hidden=!message; };
@@ -35,7 +47,7 @@
       const total = Number.isFinite(j.total) ? j.total : 0;
       const completed = Number.isFinite(j.completed) ? j.completed : 0;
       const progress = total > 0 ? Math.min(100, Math.round(completed*100/total)) : 0;
-      $('jobState').textContent = labels[j.stage] || j.stage;
+      $('jobState').textContent = labels[j.stage] || 'กำลังโหลดความคืบหน้า…';
       $('jobState').dataset.state = j.stage;
       const stageOrder = ['queued','preparing','downloading','converting'];
       const currentStage = stageOrder.indexOf(j.stage);
@@ -44,7 +56,7 @@
         step.classList.toggle('is-current', index === currentStage);
         step.classList.toggle('is-done', j.stage === 'completed' || (currentStage > index && index >= 0));
       });
-      const description = j.stage==='completed' ? 'สร้าง Image-based PDF สำเร็จแล้ว พร้อมดาวน์โหลด'
+      const description = j.stage==='completed' ? 'พร้อมดาวน์โหลด PDF'
         : j.stage==='failed' ? 'งานนี้ไม่สำเร็จ'
         : j.stage==='cancelled' ? 'งานถูกยกเลิก'
         : 'ระบบกำลังดำเนินการ: '+(labels[j.stage] || j.stage);
@@ -55,7 +67,14 @@
       $('progressTrack').setAttribute('aria-valuenow', String(progress));
       $('pageCount').textContent = completed+' / '+total+' หน้า';
       $('percent').textContent = progress+'%';
-      error($('jobError'), j.error ? j.error+(j.errorCode ? ' (รหัส: '+j.errorCode+')' : '') : '');
+      const known = {
+        source_access_denied: 'เปิดหนังสือจากลิงก์นี้ไม่ได้ ลองเปิดลิงก์ใน AnyFlip และตรวจว่าคุณมีสิทธิ์ดาวน์โหลด',
+        source_not_found: 'ไม่พบหนังสือหรือบางหน้า ลองเปิดลิงก์ใน AnyFlip อีกครั้ง',
+        source_rate_limited: 'AnyFlip ยังไม่พร้อมให้ดาวน์โหลด ลองใหม่อีกสักครู่',
+        network_error: 'เชื่อมต่อไม่ได้ ตรวจอินเทอร์เน็ตแล้วลองอีกครั้ง',
+      };
+      error($('jobError'), j.stage === 'failed' ? (Object.hasOwn(known, j.errorCode) ? known[j.errorCode]
+        : 'ทำรายการไม่สำเร็จ ลองใหม่อีกครั้ง หากยังไม่ได้ ให้แจ้งผู้ดูแลพร้อมรหัสรายการ (ถ้ามี)') : '');
       const done = ['completed','failed','cancelled'].includes(j.stage);
       $('cancelButton').hidden = done || j.archived;
       $('downloadButton').hidden = !j.downloadReady || j.archived;
@@ -70,18 +89,18 @@
     } catch(e) {
       if (version !== generation || currentJob !== jobID) return;
       if (e.authExpired) {
-        // The token workspace remains visible: let the user correct credentials.
+        // Internal authorization loss stops this poll; no credential UI is exposed.
         // Google mode already hides this workspace via its authentication adapter.
         stopPolling();
         $('startButton').disabled = false;
         $('cancelButton').hidden = true;
         $('downloadButton').hidden = true;
-        error($('jobError'), e.message);
+        error($('jobError'), displayError(e));
       } else {
         failures += 1;
         error($('jobError'), e.name === 'AbortError'
-          ? 'การเชื่อมต่อหมดเวลา ระบบจะลองตรวจสถานะอีกครั้ง'
-          : e.message);
+          ? 'กำลังตรวจความคืบหน้าอีกครั้ง ไม่ต้องเริ่มดาวน์โหลดซ้ำ'
+          : displayError(e));
         retry = true;
       }
     } finally {
@@ -98,7 +117,7 @@
     stopPolling();
     currentJob = id;
     failures = 0;
-    $('jobReference').textContent = 'Job ID: '+id;
+    $('jobReference').textContent = 'รหัสรายการ: '+id;
     $('jobReference').hidden = false;
     $('jobPanel').hidden = false;
     $('cancelButton').hidden = false;
@@ -134,7 +153,7 @@
       const details=document.createElement('div');details.className='history-details';
       const id=document.createElement('span');id.className='history-id';
       id.textContent='งาน #'+job.id.slice(0,8);
-      id.title='Job ID: '+job.id;
+      id.title='รหัสรายการ: '+job.id;
       const pages=document.createElement('span');pages.className='history-pages';
       pages.textContent=(job.completed||0)+' / '+(job.total||0)+' หน้า'+(job.archived?' · ประวัติย้อนหลัง':'');
       details.append(id,pages);
@@ -157,7 +176,7 @@
             const next=await res.json();
             selectJob(next.id);
             await loadHistory();
-          }catch(e){if (version === generation) error($('historyError'),e.message)}
+          }catch(e){if (version === generation) error($('historyError'),displayError(e))}
           finally{retry.disabled=false}
         });
         controls.appendChild(retry);
@@ -186,7 +205,7 @@
       $('statDone').textContent=String(historySnapshot.filter(j=>j.stage==='completed').length);
       renderHistory();
       error($('historyError'),'');
-    }catch(e){error($('historyError'),e.message)}
+    }catch(e){error($('historyError'),displayError(e))}
   }
   $('historySearch').addEventListener('input',renderHistory);
   $('historyFilter').addEventListener('change',renderHistory);
@@ -225,7 +244,7 @@
       if (actionVersion !== generation) return;
       selectJob(accepted.jobs[0].id);
       await loadHistory();
-    }catch(e){if (actionVersion === generation) error($('batchError'),e.message)}
+    }catch(e){if (actionVersion === generation) error($('batchError'),displayError(e))}
     finally{if (actionVersion === generation) button.disabled=false}
   });
   $('jobForm').addEventListener('submit',async event=>{
@@ -241,9 +260,9 @@
       const j=await res.json();
       if (actionVersion !== generation) return;
       selectJob(j.id);await loadHistory();
-    }catch(e){if (actionVersion === generation) {error($('formError'),e.message);$('startButton').disabled=false;}}
+    }catch(e){if (actionVersion === generation) {error($('formError'),displayError(e));$('startButton').disabled=false;}}
   });
-  $('cancelButton').addEventListener('click',async()=>{if(!currentJob)return;try{await request('/api/jobs/'+currentJob+'/cancel',{method:'POST'});await refresh();}catch(e){error($('jobError'),e.message)}});
+  $('cancelButton').addEventListener('click',async()=>{if(!currentJob)return;try{await request('/api/jobs/'+currentJob+'/cancel',{method:'POST'});await refresh();}catch(e){error($('jobError'),displayError(e))}});
   $('downloadButton').addEventListener('click',async()=>{
     if(!currentJob)return;
     try{
@@ -252,7 +271,7 @@
       const blob=await res.blob();const url=URL.createObjectURL(blob);
       const a=document.createElement('a');a.href=url;a.download='anyflip-'+currentJob+'.pdf';document.body.appendChild(a);a.click();a.remove();
       setTimeout(()=>URL.revokeObjectURL(url),10000);
-    }catch(e){error($('jobError'),e.message)}finally{$('downloadButton').disabled=false;}
+    }catch(e){error($('jobError'),displayError(e))}finally{$('downloadButton').disabled=false;}
   });
 
     return {

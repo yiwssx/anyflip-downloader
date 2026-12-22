@@ -8,7 +8,6 @@
     Clock3,
     FileText,
     History,
-    Info,
     LayoutDashboard,
     PanelLeftClose,
     PanelLeftOpen,
@@ -26,7 +25,7 @@
   const sections: { key: View; title: string }[] = [
     { key: "overview", title: "ภาพรวม" },
     { key: "download", title: "ดาวน์โหลด" },
-    { key: "history", title: "ประวัติงาน" },
+    { key: "history", title: "ประวัติการดาวน์โหลด" },
     { key: "appearance", title: "การแสดงผล" },
   ];
 
@@ -41,7 +40,7 @@
 </script>
 
 <svelte:head>
-  <title>RCAT AnyFlip · Design Preview</title>
+  <title>RCAT AnyFlip · Download Workspace</title>
   <meta name="theme-color" content={isDark ? "#10271d" : "#f3faf1"} />
 </svelte:head>
 
@@ -97,9 +96,9 @@
         <div class="rounded-2xl border border-border bg-background p-4">
           <ShieldCheck size={21} class="mb-2 text-primary" aria-hidden="true" />
           <p class="text-sm font-semibold">สิทธิ์การใช้งาน</p>
-          <p class="mt-1 text-xs leading-relaxed text-muted-foreground">ใช้กับเอกสารที่ได้รับอนุญาตเท่านั้น ระบบสร้าง Image-based PDF</p>
+          <p class="mt-1 text-xs leading-relaxed text-muted-foreground">ดาวน์โหลดเฉพาะหนังสือที่คุณมีสิทธิ์ดาวน์โหลด</p>
         </div>
-        <p class="px-2 text-xs text-muted-foreground">Svelte UI · Foundation Preview</p>
+
       </div>
       {/if}
     </aside>
@@ -114,7 +113,7 @@
           </div>
         </div>
         <div class="flex items-center gap-2">
-          <span class="hidden rounded-full border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground sm:inline-flex">Design Preview</span>
+
           <Button variant="outline" size="icon" aria-label={isDark ? "เปลี่ยนเป็นธีมสว่าง" : "เปลี่ยนเป็นธีมมืด"} onclick={toggleTheme}>
             {#if isDark}<Sun size={20} aria-hidden="true" />{:else}<Moon size={20} aria-hidden="true" />{/if}
           </Button>
@@ -127,14 +126,14 @@
             <p class="mb-1 text-sm font-medium text-muted-foreground">พื้นที่ทำงาน</p>
             <h2 class="text-2xl font-bold tracking-tight sm:text-[30px]">{sections.find((x) => x.key === view)?.title}</h2>
           </div>
-          <span class="rounded-full border border-border bg-card px-3 py-1.5 text-[11px] font-semibold text-muted-foreground">SUI-01 · PREVIEW</span>
+
         </div>
 
         {#if view === "overview"}
           <Card class="rcat-hero relative overflow-hidden border-none p-6 text-white shadow-lg sm:p-8">
             <div class="relative z-10 max-w-xl">
               <p class="mb-3 text-xs font-bold uppercase tracking-widest text-white/80">RCAT DOWNLOAD CENTER</p>
-              <h3 class="text-2xl font-bold leading-tight tracking-tight sm:text-3xl">จัดการเอกสาร ได้ง่ายในที่เดียว</h3>
+              <h3 class="text-2xl font-bold leading-tight tracking-tight sm:text-3xl">ดาวน์โหลดหนังสือจาก AnyFlip</h3>
               <p class="mt-3 max-w-[46ch] text-sm leading-relaxed text-white/85">ออกแบบใหม่สำหรับหน้าจอทุกขนาด ลดขั้นตอนที่ไม่จำเป็น และเน้นการอ่านที่สบายตา</p>
               <div class="mt-6">
                 <Button variant="secondary" onclick={() => selectView("download")}>
@@ -148,7 +147,7 @@
           <section aria-label="สถานะงานตัวอย่าง" class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <Card class="flex items-center gap-4 p-5">
               <div class="grid size-12 place-items-center rounded-2xl bg-accent text-primary"><FileText size={23} aria-hidden="true" /></div>
-              <div><p class="text-sm text-muted-foreground">งานทั้งหมด</p><p class="text-3xl font-bold tracking-tight">—</p></div>
+              <div><p class="text-sm text-muted-foreground">รายการทั้งหมด</p><p class="text-3xl font-bold tracking-tight">—</p></div>
             </Card>
             <Card class="flex items-center gap-4 p-5">
               <div class="grid size-12 place-items-center rounded-2xl bg-secondary text-muted-foreground"><Clock3 size={23} aria-hidden="true" /></div>
@@ -163,21 +162,21 @@
           <Card class="p-6 sm:p-7">
             <div class="flex items-start justify-between gap-4">
               <div>
-                <h3 class="text-lg font-semibold">งานล่าสุด</h3>
-                <p class="mt-1 text-sm text-muted-foreground">ข้อมูลจริงจะปรากฏหลังเชื่อมต่อ Go API ในระยะ SUI-02</p>
+                <h3 class="text-lg font-semibold">รายการล่าสุด</h3>
+
               </div>
               <Button size="sm" variant="ghost" onclick={() => selectView("history")}>ดูประวัติ <ChevronRight size={16} aria-hidden="true" /></Button>
             </div>
             <div class="mt-5 grid min-h-32 place-items-center rounded-xl border border-dashed border-border p-6 text-center">
-              <div><History class="mx-auto mb-2 text-muted-foreground" size={26} aria-hidden="true" /><p class="text-sm font-medium">ยังไม่มีข้อมูลสำหรับแสดงผลใน Preview</p></div>
+              <div><History class="mx-auto mb-2 text-muted-foreground" size={26} aria-hidden="true" /><p class="text-sm font-medium">ยังไม่มีรายการดาวน์โหลด</p></div>
             </div>
           </Card>
         {:else if view === "download"}
           <Card class="max-w-3xl space-y-5 p-6 sm:p-8">
             <div>
               <div class="mb-3 flex size-12 items-center justify-center rounded-2xl bg-accent text-primary"><ArrowDownToLine size={24} aria-hidden="true" /></div>
-              <h3 class="text-xl font-semibold">สร้างงานดาวน์โหลด</h3>
-              <p class="mt-2 text-sm leading-relaxed text-muted-foreground">ตัวอย่าง Component และฟอร์มเท่านั้น ยังไม่มีการส่งงานไปยัง API</p>
+              <h3 class="text-xl font-semibold">ดาวน์โหลดหนังสือ</h3>
+
             </div>
             <div class="space-y-2">
               <label class="block text-sm font-semibold" for="preview-url">ลิงก์หนังสือ AnyFlip</label>
@@ -188,33 +187,33 @@
               <input id="preview-title" type="text" disabled placeholder="ใช้ชื่อหนังสืออัตโนมัติ" class="min-h-12 w-full rounded-xl border border-input bg-secondary/40 px-4 text-sm text-foreground placeholder:text-muted-foreground disabled:opacity-65" />
             </div>
             <Button disabled>เริ่มดาวน์โหลด <ArrowDownToLine size={17} aria-hidden="true" /></Button>
-            <p class="flex items-start gap-2 text-xs leading-relaxed text-muted-foreground"><Info size={17} class="mt-0.5 shrink-0" aria-hidden="true" /> การสร้างงานจริง, Progress, Retry และ Cancel จะเชื่อม Go API หลังผ่านเกณฑ์การย้ายใน SUI-02</p>
+
           </Card>
         {:else if view === "history"}
           <Card class="max-w-3xl p-6 sm:p-8">
             <h3 class="text-xl font-semibold">ประวัติการดาวน์โหลด</h3>
-            <p class="mt-2 text-sm text-muted-foreground">สถานะและข้อมูลจะดึงจาก Go Backend หลังเชื่อม API</p>
+
             <div class="mt-7 flex min-h-56 flex-col items-center justify-center rounded-2xl border border-dashed border-border p-6 text-center">
               <History size={34} class="mb-3 text-muted-foreground" aria-hidden="true" />
               <p class="font-medium">ยังไม่มีรายการให้แสดง</p>
-              <p class="mt-2 max-w-sm text-sm text-muted-foreground">Preview นี้ไม่ดึงข้อมูลส่วนตัวหรือจำลองผลดาวน์โหลดว่าเกิดขึ้นจริง</p>
+
               <div class="mt-4"><Button variant="secondary" onclick={() => selectView("download")}>ไปหน้าดาวน์โหลด</Button></div>
             </div>
           </Card>
         {:else}
           <Card class="max-w-3xl space-y-6 p-6 sm:p-8">
-            <div><h3 class="text-xl font-semibold">รูปแบบการแสดงผล</h3><p class="mt-2 text-sm text-muted-foreground">Light และ Dark ใช้ Semantic Tokens ชุดเดียวกัน</p></div>
+
             <div class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border p-4">
-              <div><p class="font-semibold">ธีมของแอป</p><p class="mt-1 text-sm text-muted-foreground">เปลี่ยนได้ทันทีใน Preview</p></div>
+              <div><p class="font-semibold">ธีมของแอป</p><p class="mt-1 text-sm text-muted-foreground">เลือกโหมดสว่างหรือมืดจากปุ่มรูปดวงอาทิตย์หรือดวงจันทร์</p></div>
               <Button variant="outline" onclick={toggleTheme}>
                 {#if isDark}<Sun size={18} aria-hidden="true" /> โหมดสว่าง{:else}<Moon size={18} aria-hidden="true" /> โหมดมืด{/if}
               </Button>
             </div>
-            <p class="text-sm leading-relaxed text-muted-foreground">ตัวอักษรและปุ่มรองรับคีย์บอร์ดและ Reduced Motion ส่วนการบันทึก Preferences จะจัดทำเมื่อเชื่อมกับ Workspace จริง</p>
+
           </Card>
         {/if}
 
-        <p class="text-xs leading-relaxed text-muted-foreground">เฉพาะตัวอย่าง UI · ยังไม่ได้เชื่อม Google Workspace, RBAC หรือข้อมูลดาวน์โหลดจริง · Production ใช้ระบบเดิม</p>
+        <p class="text-xs leading-relaxed text-muted-foreground">หน้านี้เป็นตัวอย่าง ยังดาวน์โหลดหรือดูประวัติจริงไม่ได้</p>
       </main>
     </div>
   </div>

@@ -20,7 +20,6 @@
   async function request(path, options = {}) {
     const response = await fetch(path, { ...options, credentials:'same-origin', cache:'no-store' });
     if (!response.ok) {
-      const message = await response.text();
       if (response.status === 401 || response.status === 403) {
         showLogin();
         const error = new Error(response.status === 403
@@ -29,9 +28,12 @@
         error.authExpired = true;
         throw error;
       }
+      if (response.status === 400 && options.method === "POST" && (path === "/api/jobs" || path === "/api/jobs/batch")) {
+        throw new Error('ลิงก์นี้ไม่ใช่ลิงก์หนังสือ AnyFlip ลองคัดลอกจากหน้าที่เปิดอ่านหนังสืออีกครั้ง');
+      }
       throw new Error(response.status === 429
-        ? 'ขณะนี้คิวงานเต็ม กรุณาลองใหม่อีกครั้ง'
-        : message.trim() || 'เกิดข้อผิดพลาด ('+response.status+')');
+        ? 'มีคนดาวน์โหลดพร้อมกันมาก กรุณาลองใหม่อีกสักครู่'
+        : 'ทำรายการไม่สำเร็จ ลองใหม่อีกครั้ง หากยังไม่ได้ ให้แจ้งผู้ดูแลพร้อมรหัสรายการ (ถ้ามี)');
     }
     return response;
   }
@@ -42,7 +44,7 @@
       if (!response.ok) throw new Error('ออกจากระบบไม่สำเร็จ');
       showLogin();
     } catch(e) {
-      const el = $('logoutError'); el.textContent=e.message; el.hidden=false;
+      const el = $('logoutError'); el.textContent='ออกจากระบบไม่สำเร็จ ลองใหม่อีกครั้ง'; el.hidden=false;
     }
   });
   fetch('/auth/me',{credentials:'same-origin',cache:'no-store'})

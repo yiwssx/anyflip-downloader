@@ -27,46 +27,43 @@
     <nav class="nav-links" aria-label="ส่วนต่าง ๆ ของระบบ">
       <a href="#overview" class="nav-link"><span class="nav-icon" aria-hidden="true">◫</span> ภาพรวม</a>
       <a href="#createJob" class="nav-link"><span class="nav-icon" aria-hidden="true">↧</span> ดาวน์โหลดเอกสาร</a>
-      <a href="#batch" class="nav-link"><span class="nav-icon" aria-hidden="true">▤</span> ดาวน์โหลดหลายรายการ</a>
-      <a href="#history" class="nav-link"><span class="nav-icon" aria-hidden="true">◷</span> ประวัติงาน</a>
+      <a href="#batch" class="nav-link"><span class="nav-icon" aria-hidden="true">▤</span> ดาวน์โหลดหลายเล่ม</a>
+      <a href="#history" class="nav-link"><span class="nav-icon" aria-hidden="true">◷</span> ประวัติการดาวน์โหลด</a>
     </nav>
     <div class="sidebar-bottom">
-      <div class="side-help"><span class="help-icon" aria-hidden="true">ⓘ</span><strong>เอกสารที่ได้รับอนุญาตเท่านั้น</strong><p>ระบบสร้าง Image-based PDF จากภาพ ไม่ใช่ PDF ต้นฉบับหรือไฟล์ข้อความ</p></div>
+      <div class="side-help"><span class="help-icon" aria-hidden="true">ⓘ</span><strong>เอกสารที่ได้รับอนุญาตเท่านั้น</strong><p>ไฟล์ PDF ที่ได้เปิดอ่านได้ แต่เลือกหรือค้นหาข้อความไม่ได้</p></div>
       <span class="sidebar-version">RCAT · Web Download Manager</span>
     </div>
   </aside>
   <div class="workspace-main">
-    <div class="top-utility"><span class="environment-pill"><span class="status-dot"></span> Self-hosted • Token mode</span></div>
+
     <section class="welcome" id="overview" aria-labelledby="overviewTitle">
       <div>
         <div class="eyebrow">DOWNLOAD WORKSPACE <span class="accent-line" aria-hidden="true"></span></div>
         <h1 id="overviewTitle">จัดการดาวน์โหลด<span class="highlight">ได้ในที่เดียว</span></h1>
         <p>แปลงหน้าเอกสาร AnyFlip เป็นไฟล์ PDF ติดตามความคืบหน้า และจัดการประวัติการใช้งานของคุณ</p>
-        <a class="jump-link" href="#createJob">สร้างงานดาวน์โหลด <span aria-hidden="true">↗</span></a>
+        <a class="jump-link" href="#createJob">ดาวน์โหลดหนังสือ <span aria-hidden="true">↗</span></a>
       </div>
       <div class="hero-symbol" aria-hidden="true"><img src="/logo.svg" alt="" width="160" height="160"></div>
     </section>
     
-<section class="access-card" aria-labelledby="accessTitle">
-  <div class="section-heading compact"><span class="mini-icon" aria-hidden="true">✳</span><div><h2 id="accessTitle">การเข้าถึงระบบ</h2><p>โหมดเดิมสำหรับการเชื่อมต่อผ่าน LAN</p></div></div>
-  <div class="field"><label for="token">Access Token</label><input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="กรอกรหัสที่ผู้ดูแลระบบกำหนด" aria-describedby="tokenHelp" required><p class="hint" id="tokenHelp">เก็บไว้เฉพาะเซสชันของเบราว์เซอร์ • โปรดใช้ผ่านการเชื่อมต่อที่เชื่อถือได้</p></div>
-</section>
+
     <section class="metrics" aria-label="สรุปงานดาวน์โหลด">
-      <div class="metric"><div class="metric-icon all" aria-hidden="true">▤</div><div><span>งานทั้งหมด</span><strong id="statTotal">—</strong></div></div>
+      <div class="metric"><div class="metric-icon all" aria-hidden="true">▤</div><div><span>รายการทั้งหมด</span><strong id="statTotal">—</strong></div></div>
       <div class="metric"><div class="metric-icon active" aria-hidden="true">◷</div><div><span>กำลังดำเนินการ</span><strong id="statActive">—</strong></div></div>
-      <div class="metric"><div class="metric-icon done" aria-hidden="true">✓</div><div><span>เสร็จสมบูรณ์</span><strong id="statDone">—</strong></div></div>
+      <div class="metric"><div class="metric-icon done" aria-hidden="true">✓</div><div><span>ดาวน์โหลดสำเร็จ</span><strong id="statDone">—</strong></div></div>
     </section>
     <div class="content-grid">
       <div class="primary-column">
         <section class="panel" id="createJob" aria-labelledby="newJobTitle">
-          <div class="section-heading"><span class="section-icon" aria-hidden="true">↧</span><div><span class="section-eyebrow">NEW DOWNLOAD</span><h2 id="newJobTitle">สร้างงานดาวน์โหลด</h2><p>กรอกลิงก์เอกสารที่คุณมีสิทธิ์ดาวน์โหลด ระบบจะประมวลผลให้โดยอัตโนมัติ</p></div></div>
+          <div class="section-heading"><span class="section-icon" aria-hidden="true">↧</span><div><span class="section-eyebrow">NEW DOWNLOAD</span><h2 id="newJobTitle">ดาวน์โหลดหนังสือ</h2><p>กรอกลิงก์เอกสารที่คุณมีสิทธิ์ดาวน์โหลด ระบบจะประมวลผลให้โดยอัตโนมัติ</p></div></div>
           <form id="jobForm">
             <div class="field"><label for="bookURL">ลิงก์หนังสือ AnyFlip <span class="required">*</span></label>
               <input id="bookURL" type="url" inputmode="url" spellcheck="false" autocomplete="url" required placeholder="https://anyflip.com/publisher/book" aria-describedby="urlHint">
               <p class="hint" id="urlHint">รองรับลิงก์หนังสือ AnyFlip ที่เข้าถึงได้และได้รับอนุญาต</p>
             </div>
             <div class="fields"><div class="field"><label for="bookTitle">ชื่อไฟล์ PDF <span class="optional">ไม่บังคับ</span></label><input id="bookTitle" maxlength="110" placeholder="ใช้ชื่อหนังสืออัตโนมัติ"></div>
-              <div class="field"><label for="threads">ดาวน์โหลดพร้อมกัน</label><select id="threads"><option value="1">1 หน้า</option><option value="2">2 หน้า</option><option value="3" selected>3 หน้า</option><option value="4">4 หน้า</option><option value="6">6 หน้า</option><option value="8">8 หน้า</option></select></div></div>
+              <div class="field"><label for="threads">จำนวนหน้าที่ดาวน์โหลดพร้อมกัน</label><select id="threads"><option value="1">1 หน้า</option><option value="2">2 หน้า</option><option value="3" selected>3 หน้า</option><option value="4">4 หน้า</option><option value="6">6 หน้า</option><option value="8">8 หน้า</option></select></div></div>
             <div class="quality-box"><label class="quality-toggle" for="bestQuality"><input id="bestQuality" type="checkbox"><span><strong>ใช้ภาพความละเอียดสูงสุด</strong><small>เลือกจากภาพที่ผู้เผยแพร่ระบุไว้ อาจใช้เวลาและข้อมูลมากขึ้น</small></span></label></div>
             <div class="form-actions"><button class="primary" id="startButton" type="submit"><span aria-hidden="true">↧</span> เริ่มดาวน์โหลด</button><span class="action-hint">ระบบจะแสดงความคืบหน้าด้านล่าง</span></div>
             <p class="error" id="formError" role="alert" hidden></p>
@@ -78,27 +75,27 @@
           <div class="progress-steps" aria-label="ขั้นตอนการทำงาน"><span data-stage="queued">เข้าคิว</span><span data-stage="preparing">เตรียมข้อมูล</span><span data-stage="downloading">ดาวน์โหลด</span><span data-stage="converting">สร้าง PDF</span></div>
           <div class="track" role="progressbar" aria-label="ความคืบหน้าการดาวน์โหลด" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressTrack"><progress class="fill" id="progressFill" value="0" max="100" aria-hidden="true"></progress></div>
           <div class="meta"><span id="pageCount">0 / 0 หน้า</span><strong id="percent">0%</strong></div>
-          <div class="actions"><button type="button" class="danger" id="cancelButton">ยกเลิกงาน</button><button type="button" class="primary" id="downloadButton" hidden>↧ ดาวน์โหลด Image-based PDF</button></div>
+          <div class="actions"><button type="button" class="danger" id="cancelButton">ยกเลิกงาน</button><button type="button" class="primary" id="downloadButton" hidden>↧ ดาวน์โหลด PDF</button></div>
           <p class="error" id="jobError" role="alert" hidden></p><p class="job-ref" id="jobReference" aria-label="รหัสงานสำหรับตรวจสอบ" hidden></p>
         </section>
         <section class="panel" id="batch" aria-labelledby="batchTitle">
-          <div class="section-heading"><span class="section-icon blue" aria-hidden="true">▤</span><div><span class="section-eyebrow">BATCH DOWNLOAD</span><h2 id="batchTitle">ดาวน์โหลดหลายรายการ</h2><p>เพิ่มเอกสารเข้าคิวพร้อมกันสูงสุด 8 รายการ โดยใช้การตั้งค่าจากฟอร์มด้านบน</p></div></div>
+          <div class="section-heading"><span class="section-icon blue" aria-hidden="true">▤</span><div><span class="section-eyebrow">BATCH DOWNLOAD</span><h2 id="batchTitle">ดาวน์โหลดหลายเล่ม</h2><p>เพิ่มเอกสารเข้าคิวพร้อมกันสูงสุด 8 รายการ โดยใช้การตั้งค่าจากฟอร์มด้านบน</p></div></div>
           <label for="batchURLs">ลิงก์หนังสือ AnyFlip <span class="optional">หนึ่ง URL ต่อบรรทัด</span></label>
           <textarea id="batchURLs" rows="5" spellcheck="false" placeholder="https://anyflip.com/publisher/book-one&#10;https://anyflip.com/publisher/book-two" aria-describedby="batchHelp"></textarea>
-          <div class="batch-footer"><span class="hint" id="batchHelp"><strong id="batchCount">0 / 8</strong> รายการในคิวที่กำลังเตรียม</span><button id="batchStartButton" type="button" class="secondary">เพิ่มรายการเข้าคิว <span aria-hidden="true">→</span></button></div>
+          <div class="batch-footer"><span class="hint" id="batchHelp"><strong id="batchCount">0 / 8</strong> รายการในคิวที่กำลังเตรียม</span><button id="batchStartButton" type="button" class="secondary">เริ่มดาวน์โหลดหลายเล่ม <span aria-hidden="true">→</span></button></div>
           <p class="error" id="batchError" role="alert" hidden></p>
         </section>
       </div>
       <div class="secondary-column">
         <section class="panel history-panel" id="history" aria-labelledby="historyTitle">
-          <div class="progresshead"><div><span class="section-eyebrow">RECENT ACTIVITY</span><h2 id="historyTitle">ประวัติงานล่าสุด</h2></div><button type="button" class="button-quiet" id="refreshHistory">↻ รีเฟรช</button></div>
-          <div class="history-tools"><label class="visually-hidden" for="historySearch">ค้นหาด้วยรหัสงาน</label><input id="historySearch" type="search" placeholder="ค้นหารหัสงาน..." autocomplete="off"><label class="visually-hidden" for="historyFilter">กรองสถานะงาน</label><select id="historyFilter" aria-label="กรองสถานะงาน"><option value="all">ทุกสถานะ</option><option value="active">กำลังทำงาน</option><option value="completed">สำเร็จ</option><option value="failed">ไม่สำเร็จ</option><option value="cancelled">ยกเลิกแล้ว</option></select></div>
+          <div class="progresshead"><div><span class="section-eyebrow">RECENT ACTIVITY</span><h2 id="historyTitle">ประวัติการดาวน์โหลดล่าสุด</h2></div><button type="button" class="button-quiet" id="refreshHistory">↻ รีเฟรช</button></div>
+          <div class="history-tools"><label class="visually-hidden" for="historySearch">ค้นหาด้วยรหัสงาน</label><input id="historySearch" type="search" placeholder="ค้นหารหัสงาน..." autocomplete="off"><label class="visually-hidden" for="historyFilter">กรองสถานะงาน</label><select id="historyFilter" aria-label="กรองสถานะงาน"><option value="all">ทุกสถานะ</option><option value="active">กำลังดาวน์โหลด</option><option value="completed">สำเร็จ</option><option value="failed">ไม่สำเร็จ</option><option value="cancelled">ยกเลิกแล้ว</option></select></div>
           <div id="historyList" aria-live="polite"><div class="empty-state"><span aria-hidden="true">◷</span><strong>กำลังโหลดประวัติ</strong><p>รายการงานจะปรากฏที่นี่</p></div></div>
           <p class="error" id="historyError" role="alert" hidden></p>
           <p class="history-footnote">เก็บประวัติสูงสุด 50 รายการนานไม่เกิน 7 วัน • ไฟล์ PDF หมดอายุภายใน 1 ชั่วโมง • งานย้อนหลังที่กู้คืนหลังรีสตาร์ตไม่สามารถดาวน์โหลดหรือลองใหม่ได้</p>
         </section>
         <aside class="notice" aria-label="ข้อควรทราบ">
-          <span aria-hidden="true" class="notice-icon">ⓘ</span><div><strong>เกี่ยวกับไฟล์ PDF</strong><p>ผลลัพธ์เป็น <strong>Image-based PDF</strong> ไม่ใช่ไฟล์ PDF ต้นฉบับที่เก็บข้อความหรือกราฟิกเวกเตอร์ ระบบไม่ข้ามสิทธิ์ดาวน์โหลดหรือ DRM</p></div>
+          <span aria-hidden="true" class="notice-icon">ⓘ</span><div><strong>เกี่ยวกับไฟล์ PDF</strong><p>ดาวน์โหลดเฉพาะหนังสือที่คุณมีสิทธิ์ดาวน์โหลด ไฟล์ PDF ที่ได้เปิดอ่านได้ แต่เลือกหรือค้นหาข้อความไม่ได้</p></div>
         </aside>
       </div>
     </div>

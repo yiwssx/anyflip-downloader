@@ -8,7 +8,9 @@
 
   function report(message) {
     const el = $('adminError');
-    el.textContent = message || '';
+    el.textContent = !message ? '' : [409,428].includes(message.status)
+      ? 'รายการนี้ถูกเปลี่ยนแปลงแล้ว กรุณารีเฟรชก่อนดำเนินการอีกครั้ง'
+      : 'ทำรายการไม่สำเร็จ ลองใหม่อีกครั้ง หากยังไม่ได้ ให้แจ้งผู้ดูแล';
     el.hidden = !message;
   }
   async function api(path, options) {
@@ -91,7 +93,7 @@
         ownerCode.title=item.owner || '';
         owner.appendChild(ownerCode);
         tr.appendChild(owner);
-        tr.appendChild(node('td',(jobNames[item.stage] || item.stage) + (item.errorCode ? ' · '+item.errorCode : '')));
+        tr.appendChild(node('td',jobNames[item.stage] || 'ยังไม่ทราบสถานะ'));
         tr.appendChild(node('td',String(item.completed)+' / '+String(item.total)));
         tr.appendChild(node('td',dateText(item.created)));
         const action = node('td');
@@ -111,7 +113,7 @@
               report('');
               await refreshAll();
               $('adminJobsTitle').focus();
-            } catch(e) {report(e.message)}
+            } catch(e) {report(e)}
             finally {cancel.disabled=false}
           });
           action.appendChild(cancel);
@@ -178,7 +180,7 @@
               const replacement=Array.from($('adminUserRows').querySelectorAll('select'))
                 .find(el=>el.dataset.identityRef===u.identityRef);
               if(replacement) replacement.focus();
-            } catch(e) {report(e.message);select.value=u.role}
+            } catch(e) {report(e);select.value=u.role}
           } else select.value=u.role;
           select.disabled=false;
         });
@@ -218,7 +220,7 @@
     refreshButton.setAttribute('aria-busy','true');
     try {
       await Promise.all([refreshSummary(),refreshJobs(),refreshUsers(),refreshAudit()]);
-    } catch(e) {report(e.message)}
+    } catch(e) {report(e)}
     finally {
       refreshButton.disabled=false;
       refreshButton.removeAttribute('aria-busy');
@@ -248,7 +250,7 @@
   $('adminRefresh').addEventListener('click',refreshAll);
   $('adminJobSearch').addEventListener('input',renderJobs);
   $('adminUserSearch').addEventListener('input',renderUsers);
-  $('adminPrev').addEventListener('click',()=>{if(currentPage>0){currentPage--;refreshJobs().catch(e=>report(e.message))}});
-  $('adminNext').addEventListener('click',()=>{if((currentPage+1)*pageSize<jobTotal){currentPage++;refreshJobs().catch(e=>report(e.message))}});
+  $('adminPrev').addEventListener('click',()=>{if(currentPage>0){currentPage--;refreshJobs().catch(e=>report(e))}});
+  $('adminNext').addEventListener('click',()=>{if((currentPage+1)*pageSize<jobTotal){currentPage++;refreshJobs().catch(e=>report(e))}});
   checkRole();
 })();
