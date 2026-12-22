@@ -378,6 +378,7 @@ class ReviewedProductTests(unittest.TestCase):
             def open(opener, request, *, timeout):
                 prefix = "https://api.github.com/repos/" + guard.REPOSITORY
                 self.assertTrue(request.full_url.startswith(prefix))
+                self.assertEqual(request.get_header("Authorization"), "Bearer fixture-read-token")
                 path = request.full_url[len(prefix):]
                 calls.append(path)
                 return io.BytesIO(json.dumps(rows[path]).encode("ascii"))
@@ -386,7 +387,8 @@ class ReviewedProductTests(unittest.TestCase):
             event_file = Path(temp)/"event.json"
             output_file = Path(temp)/"output"
             event_file.write_text(json.dumps(event))
-            env.update(GITHUB_EVENT_PATH=str(event_file), GITHUB_OUTPUT=str(output_file))
+            env.update(GITHUB_EVENT_PATH=str(event_file), GITHUB_OUTPUT=str(output_file),
+                       RCAT_PUBLISHER_READ_TOKEN="fixture-read-token")
             cwd = Path.cwd()
             try:
                 os.chdir(self.root)
@@ -471,3 +473,96 @@ class ReviewedWebPublisherSequenceTests(ReviewedProductTests):
             self.source = self.commit("outside reviewed successor scope")
             with self.assertRaises(ValueError):
                 verify()
+
+
+class PublicationRepairTests(unittest.TestCase):
+    def setUp(self):
+        self.failed = guard.PUBLICATION_FAILED_SOURCE
+        self.base = guard.PUBLICATION_FAILED_BASE
+        self.run_path = "/actions/runs/" + str(guard.PUBLICATION_FAILED_RUN)
+        def header(old, new):
+            return f":100644 100644 {old} {new} M".encode()
+        self.css = [header(*guard.PUBLICATION_FAILED_CSS), guard.PATH, b""]
+        self.edits = [row for path, old in guard.PUBLICATION_REPAIR_OLD.items()
+                      for row in (header(old, "a"*40), path)] + [b""]
+        self.calls = {
+            ("rev-list", "--parents", "-n", "1", self.failed):
+                f"{self.failed} {self.base}".encode(),
+            ("rev-parse", self.failed+"^{tree}"): guard.PUBLICATION_FAILED_TREE.encode(),
+            ("diff-tree", "--no-commit-id", "--raw", "-r", "-z", "--no-renames",
+             "--no-abbrev", self.base, self.failed, "--"): bytes(1).join(self.css),
+        }
+        self.api = {
+            self.run_path: dict(id=guard.PUBLICATION_FAILED_RUN, workflow_id=393061503,
+                                head_sha=self.failed, head_branch="main", event="push", run_attempt=1,
+                                status="completed", conclusion="failure", repository={"id":guard.REPOSITORY_ID},
+                                head_repository={"id":guard.REPOSITORY_ID}),
+            self.run_path+"/artifacts?per_page=20": dict(total_count=0, artifacts=[]),
+        }
+
+    def repair(self, edits=None):
+        guard.publication_repair(lambda *cmd: self.calls[cmd], self.api.__getitem__,
+                                 self.edits if edits is None else edits)
+
+    def test_exact_failed_source_and_artifact_absence_pass(self):
+        self.repair()
+
+    def test_replayed_successful_or_published_run_refused(self):
+        original = self.api[self.run_path]
+        for fields in (dict(run_attempt=2), dict(conclusion="success"), dict(head_sha="f"*40)):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.api[self.run_path] = dict(original, **fields)
+                self.repair()
+        self.api[self.run_path] = original
+        self.api[self.run_path+"/artifacts?per_page=20"] = dict(total_count=1, artifacts=[{}])
+        with self.assertRaises(ValueError):
+            self.repair()
+
+    def test_nonexact_tooling_edits_and_failed_delta_refused(self):
+        with self.assertRaises(ValueError):
+            self.repair(self.edits[:-2] + [b"README.md", b""])
+        with self.assertRaises(ValueError):
+            self.repair(self.edits[:-3] + [b""])
+        key = ("rev-parse", self.failed+"^{tree}")
+        self.calls[key] = b"f"*40
+        with self.assertRaises(ValueError):
+            self.repair()
+
+    def test_repair_counts_one_release_not_two(self):
+        from unittest.mock import patch
+        from datetime import datetime, timezone
+        anchor, repaired, future = "1"*40, "2"*40, "3"*40
+        bootstrap = self.base
+        history = chr(10).encode().join(f"{child} {parent}".encode() for child, parent in
+                                 ((bootstrap, anchor), (self.failed, bootstrap),
+                                  (repaired, self.failed), (future, repaired)))
+        def git(*cmd):
+            if cmd[:3] == ("rev-list", "--reverse", "--parents"):
+                return history if cmd[-1].endswith(future) else chr(10).encode().join(history.splitlines()[:3])
+            if cmd[:4] == ("rev-list","--parents","-n","1"):
+                return f"{anchor} {guard.REVIEWED_WEB_PARENT}".encode()
+            if cmd[0] == "diff-tree":
+                if cmd[-2] == future: return bytes(1).join(self.css)
+                if cmd[-2] == self.failed and cmd[-3] == bootstrap: return bytes(1).join(self.css)
+                return bytes(1).join(self.edits)
+            if cmd[0] == "rev-parse":
+                return b"4"*40
+            raise AssertionError(cmd)
+        def api(path):
+            sha=path.split("/")[2]
+            return [dict(number=guard.REVIEWED_WEB_PR if sha==bootstrap else 171,
+                         head={"sha":"5"*40})]
+        now=datetime(2026,12,22,tzinfo=timezone.utc)
+        with (patch.object(guard,"reviewed_web_bridge"), patch.object(guard,"reviewed_web_delta"),
+             patch.object(guard,"publication_repair") as repair, patch.object(guard,"reviewed_merge")):
+            self.assertEqual(guard.reviewed_main(anchor,self.failed,repaired,now,now,git,api,product=True),2)
+            self.assertEqual(guard.reviewed_main(anchor,repaired,future,now,now,git,api,product=True),3)
+            self.assertEqual(repair.call_count,2)
+
+    def test_metadata_token_required_without_request(self):
+        import os
+        from unittest.mock import patch
+        with (patch.dict(os.environ, {"RCAT_PUBLISHER_READ_TOKEN":""}),
+             patch("urllib.request.build_opener") as opener, self.assertRaises(ValueError)):
+            guard.api_get("/pulls/1")
+        opener.assert_not_called()
