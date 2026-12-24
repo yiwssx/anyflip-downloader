@@ -7,6 +7,11 @@ on:
     branches: [main]
     paths:
       - 'frontend/src/**'
+      - 'frontend/public/**'
+      - 'frontend/tests/**'
+      - 'pdf_output*_test.go'
+      - 'pdf_exif*_test.go'
+      - 'webp_color*_test.go'
       # Exact forward publication repair only; publisher rejects unrelated tooling.
       - '.github/workflows/release.yml'
       - 'web/app.js'
@@ -56,7 +61,8 @@ jobs:
       github.run_attempt == '1' && github.event.forced == false &&
       github.event.deleted == false && vars.RCAT_ANYFLIP_PILOT_ENABLED == 'true' &&
       (github.event.before == vars.RCAT_ANYFLIP_PILOT_BASE || startsWith(vars.RCAT_ANYFLIP_PILOT_BASE, 'reviewed-main:') ||
-      startsWith(vars.RCAT_ANYFLIP_PILOT_BASE, 'reviewed-product:'))))
+      startsWith(vars.RCAT_ANYFLIP_PILOT_BASE, 'reviewed-product:') ||
+      startsWith(vars.RCAT_ANYFLIP_PILOT_BASE, 'reviewed-components:'))))
     permissions:
       contents: read
       actions: read

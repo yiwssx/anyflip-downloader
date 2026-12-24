@@ -566,3 +566,88 @@ class PublicationRepairTests(unittest.TestCase):
              patch("urllib.request.build_opener") as opener, self.assertRaises(ValueError)):
             guard.api_get("/pulls/1")
         opener.assert_not_called()
+
+
+class ComponentScopeTests(unittest.TestCase):
+    def row(self, path, status=b"M", *, mode=b"100644"):
+        old, new, zero = b"a"*40, b"b"*40, b"0"*40
+        if status == b"A":
+            return [b":000000 "+mode+b" "+zero+b" "+new+b" A", path]
+        if status == b"D":
+            return [b":"+mode+b" 000000 "+old+b" "+zero+b" D", path]
+        return [b":100644 "+mode+b" "+old+b" "+new+b" M", path]
+
+    def test_component_families(self):
+        rows = []
+        for path, status in (
+            (b"frontend/src/app.css", b"M"),
+            (b"frontend/src/lib/components/ui/card/new-card.svelte", b"A"),
+            (b"frontend/src/lib/components/ui/card/theme.ts", b"D"),
+            (b"frontend/public/fonts/new.woff2", b"A"),
+            (b"frontend/tests/feature-journey.mjs", b"A"),
+            (b"pdf_output.go", b"M"),
+            (b"pdf_exif_orientation_test.go", b"A"),
+        ):
+            rows += self.row(path,status)
+        guard.component_delta(rows + [b""])
+
+    def test_protected_boundary_mixed_edges_and_modes(self):
+        safe = self.row(b"frontend/src/app.css")
+        for path in (
+            b"frontend/src/FunctionalApp.svelte", b"frontend/src/lib/jobs/workspace.svelte.ts",
+            b"frontend/src/lib/api/client.ts", b"frontend/src/lib/components/AuthBox.svelte",
+            b"frontend/src/lib/components/.evil.ts", b"frontend/src/lib/components/../entry.ts",
+            b"frontend/public/worker.js", b"frontend/tests/token.mjs", b"frontend/package.json",
+            b"frontend/package-lock.json", b"anyflip.go", b"new_feature.go",
+            b"image_quality.go", b"new_feature_test.go", b"web/app.js", b"Dockerfile.svelte",
+            b".github/workflows/release.yml", b"scripts/check-anyflip-release-handoff.py",
+            b"deploy/staging/anyflip-reusable-stage-adapter.py",
+        ):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                guard.component_delta(safe+self.row(path)+[b""])
+        for rows in (
+            safe+safe, self.row(b"pdf_output.go",b"A"),
+            self.row(b"frontend/src/lib/components/X.svelte",mode=b"120000"),
+            self.row(b"frontend/public/logo.svg",mode=b"100755"),
+        ):
+            with self.assertRaises(ValueError):
+                guard.component_delta(rows+[b""])
+
+
+class ComponentHistoryTests(ReviewedProductTests):
+    def test_explicit_component_enrollment_and_actual_history(self):
+        from unittest.mock import patch
+
+        self.git("reset", "--hard", self.anchor)
+        for path in guard.COMPONENTS_BRIDGE_OLD:
+            self.write(path.decode(), "old reviewed tooling")
+        initial = self.commit("accepted product source")
+        old = {p:self.git("rev-parse", initial+":"+p.decode()).strip().decode()
+               for p in guard.COMPONENTS_BRIDGE_OLD}
+        for path in old:
+            self.write(path.decode(), "new reviewed tooling")
+        self.anchor = self.commit("reviewed component bridge")
+        self.write("frontend/src/lib/components/ui/card/Card.svelte", "<p>Card</p>")
+        self.source = self.commit("reviewed component")
+        env,event,rows = self.fixture(mode="reviewed-components:")
+        head = "9"*40
+        bridge = dict(number=444,state="closed",merged=True,draft=False,
+                      merged_at="2026-12-01T03:00:00Z",merged_by={"id":guard.OWNER_ID},
+                      head=dict(sha=head,repo=self.repo),base=dict(ref="main",repo=self.repo),
+                      merge_commit_sha=self.anchor)
+        key = "/commits/"+self.anchor+"/pulls?per_page=100"
+        rows[key] = [bridge]
+        rows["/pulls/444"] = bridge
+        rows["/git/commits/"+head] = {"sha":head,"tree":{"sha":self.git(
+            "rev-parse", self.anchor+"^{tree}").strip().decode()}}
+        with patch.multiple(guard,COMPONENTS_BASE=initial,COMPONENTS_BRIDGE_OLD=old):
+            self.assertEqual(guard.validate(env,event,self.git,self.now,rows.__getitem__),
+                             "v0.2.0-rc.120")
+            for changes in (dict(PILOT_BASE="reviewed-components:"+initial),
+                            dict(GITHUB_RUN_ATTEMPT="2"),
+                            dict(PILOT_EXPIRES_AT="2026-12-01T01:00:00Z")):
+                with self.assertRaises(ValueError):
+                    guard.validate(dict(env,**changes),event,self.git,self.now,rows.__getitem__)
+            bridge["merged_by"]={"id":1}
+            with self.assertRaises(ValueError):
+                guard.validate(env,event,self.git,self.now,rows.__getitem__)

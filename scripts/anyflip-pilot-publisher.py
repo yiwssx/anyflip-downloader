@@ -156,6 +156,82 @@ PUBLICATION_FAILED_CSS = ("1ef907fa002a3d7d9f91e19af7550adeef4eef60",
                           "d570aa0427a0fac59ecedade94f1e4bc7404f6b3")
 
 
+# Explicit opt-in after the last accepted rc.122, not a reinterpretation of
+# reviewed-product. The anchor is the separately owner-reviewed tooling child.
+COMPONENTS_BASE = "275951e237c73e69b3d3131c811a540469720d87"
+COMPONENTS_BRIDGE_OLD = {
+    b".github/workflows/release.yml": "5c2a32e6c97d6cffbfd2e76a6e7e782693143628",
+    b"scripts/anyflip-pilot-publisher.py": "c4251448d531532a91dcb316942d7b51ee487954",
+    b"tests/test_anyflip_pilot_publisher.py": "0f72065fbeb591fa683c1643fc40a2d111982f54",
+}
+# Go is still a flat package; new Go code and security-sensitive download,
+# workspace, network and auth paths need explicit review, not filename guesses.
+COMPONENTS_GO = frozenset((b"pdf_output.go", b"pdf_exif.go", b"webp_color.go"))
+COMPONENTS_PROTECTED = (b"admin", b"auth", b"credential", b"config", b"cookie",
+    b"deploy", b"google", b"login", b"logout", b"network", b"oauth", b"payment",
+    b"policy", b"quota", b"rbac", b"secret", b"security", b"session", b"token")
+
+
+def component_path(path, status):
+    parts = path.split(b"/")
+    if not all(PRODUCT_SEGMENT.fullmatch(part)
+               and not any(token in part.lower() for token in COMPONENTS_PROTECTED)
+               for part in parts):
+        return False
+    if path in COMPONENTS_GO:
+        return status == b"M"
+    if b"/" not in path and path.endswith(b"_test.go"):
+        return any(path == go[:-3] + b"_test.go" or path.startswith(go[:-3] + b"_")
+                   for go in COMPONENTS_GO)
+    if path == b"frontend/src/app.css":
+        return status == b"M"
+    if path.startswith(b"frontend/src/lib/components/"):
+        return path.endswith((b".svelte", b".ts", b".js", b".css"))
+    if path.startswith(b"frontend/public/"):
+        return path.endswith((b".svg", b".png", b".jpg", b".jpeg", b".webp",
+                              b".ico", b".woff", b".woff2", b".ttf"))
+    if path.startswith(b"frontend/tests/"):
+        return path.endswith((b".mjs", b".js", b".ts"))
+    return False
+
+
+def component_delta(rows):
+    need(3 <= len(rows) <= 201 and len(rows) % 2 == 1 and rows[-1] == b"")
+    seen = set()
+    for header, path in zip(rows[:-1:2], rows[1:-1:2]):
+        edge = RAW_EDGE.fullmatch(header)
+        need(edge is not None and path not in seen)
+        seen.add(path)
+        old_mode, new_mode, old_oid, new_oid, status = edge.groups()
+        zero, regular, absent = b"0"*40, b"100644", b"000000"
+        need(old_oid != new_oid and (
+            status == b"M" and (old_mode, new_mode) == (regular, regular)
+            and zero not in (old_oid, new_oid)
+            or status == b"A" and (old_mode, new_mode) == (absent, regular)
+            and old_oid == zero and new_oid != zero
+            or status == b"D" and (old_mode, new_mode) == (regular, absent)
+            and old_oid != zero and new_oid == zero
+        ))
+        need(component_path(path, status))
+
+
+def component_bridge(git, api, anchor, start, now, source):
+    need(git("rev-list", "--parents", "-n", "1", anchor).split()
+         == [anchor.encode(), COMPONENTS_BASE.encode()])
+    rows = git("diff-tree", "--no-commit-id", "--raw", "-r", "-z",
+               "--no-renames", "--no-abbrev", COMPONENTS_BASE, anchor, "--").split(bytes(1))
+    edits = regular_edits(rows)
+    need(set(edits) == set(COMPONENTS_BRIDGE_OLD) and all(
+        edits[path][0] == old for path, old in COMPONENTS_BRIDGE_OLD.items()))
+    matches = api("/commits/"+anchor+"/pulls?per_page=100")
+    need(type(matches) is list and len(matches) == 1)
+    number = matches[0]["number"]
+    need(type(number) is int and number > 0)
+    pins = dict(PILOT_REVIEWED_PR_HEAD=matches[0]["head"]["sha"],
+                PILOT_REVIEWED_PR_TREE=git("rev-parse", anchor+"^{tree}").strip().decode("ascii"))
+    reviewed_merge(pins, anchor, start, now, git, api, number=number, current=source)
+
+
 def publication_repair(git, api, rows):
     # Bind the failed source/parent/tree, product bytes, exact old tooling and
     # independently recorded first-attempt failure with no published artifact.
@@ -228,13 +304,15 @@ def api_get(path):
     return json.loads(data)
 
 
-def reviewed_main(anchor, base, source, start, now, git, api, *, product=False):
+def reviewed_main(anchor, base, source, start, now, git, api, *, product=False, components=False):
     """Explicit opt-in only. Check every edge since the approved main anchor."""
     need(all(OID.fullmatch(v) and v != "0"*40 for v in (anchor, base, source)))
     history = git("rev-list", "--reverse", "--parents", anchor+".."+source).splitlines()
     previous = anchor
     repair_count = 0
     web_lane = product and git("rev-list", "--parents", "-n", "1", anchor).split() == [anchor.encode(), REVIEWED_WEB_PARENT.encode()]
+    if components:
+        component_bridge(git, api, anchor, start, now, source)
     if web_lane:
         reviewed_web_bridge(git, anchor)
     for line in history:
@@ -253,6 +331,8 @@ def reviewed_main(anchor, base, source, start, now, git, api, *, product=False):
                 repair_count += 1
             else:
                 need(set(regular_edits(rows)) <= WEB_PRESENTATION)
+        elif components:
+            component_delta(rows)
         elif product:
             product_delta(rows)
         else:
@@ -331,7 +411,8 @@ def required_push_ci(source, api):
 def validate(env, event, git, now, api=None):
     base, source = env.get("PILOT_BASE",""), env.get("GITHUB_SHA","")
     product = base.startswith("reviewed-product:")
-    recurring = product or base.startswith("reviewed-main:")
+    components = base.startswith("reviewed-components:")
+    recurring = product or components or base.startswith("reviewed-main:")
     if recurring:
         anchor, base = base.split(":", 1)[1], event["before"]
     start, end = utc(env.get("PILOT_ISSUED_AT")), utc(env.get("PILOT_EXPIRES_AT"))
@@ -350,7 +431,7 @@ def validate(env, event, git, now, api=None):
          and git("status","--porcelain")==b"")
     if recurring:
         need(not any(env.get(k) for k in ('PILOT_REVIEWED_SOURCE', 'PILOT_REVIEWED_PR_HEAD', 'PILOT_REVIEWED_PR_TREE')))
-        depth = reviewed_main(anchor, base, source, start, now, git, api, product=product)
+        depth = reviewed_main(anchor, base, source, start, now, git, api, product=product, components=components)
         rc = int(version.rsplit(".", 1)[1]) + depth - 1
         need(rc <= 999999999)
         return "v0.2.0-rc." + str(rc)
