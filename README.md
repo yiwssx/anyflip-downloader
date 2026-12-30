@@ -57,7 +57,7 @@ Default: use the first image listed in publisher metadata, with explicit 404/410
 anyflip-downloader -best-quality https://anyflip.com/publisher/book
 ```
 
-The Web GUI also offers an **unchecked** quality-selection checkbox. This mode can download multiple images per page, increasing network use and time. It never guesses unlisted URLs or bypasses 401/403 access controls, rate limiting or third-party restrictions; any restricted, malformed or network-failed candidate causes a fail-closed job. Largest pixel dimensions are not proof of best perceptual quality or of access to the publisher's original PDF. Verify the result with an authorized book before accepting quality claims. [P1 verification matrix](docs/P1_VERIFICATION.md).
+The Web GUI also offers an **unchecked** quality-selection checkbox. This mode can download multiple images per page, increasing network use and time. It never guesses unlisted URLs or bypasses 401/403 access controls, rate limiting or third-party restrictions; any restricted, malformed or network-failed candidate causes a fail-closed job. Largest pixel dimensions are not proof of best perceptual quality or of access to the publisher's original PDF. Verify the result with an authorized book before accepting quality claims. [P1 verification matrix](docs/PDF_PROCESSING.md).
 
 ### Set title manually
 
@@ -223,7 +223,7 @@ ownership; a secure HTTP client alone does not make a public endpoint safe.
 
 ## Self-hosted Web GUI (MVP)
 
-**Google Workspace sign-in (opt-in):** set `ANYFLIP_AUTH_MODE=google` after configuring an HTTPS hostname and Google OAuth Web Client. Only signed, verified Google Workspace accounts in `@rcat.ac.th` may use the GUI; local passwords, Admin accounts and Access Token fields are not used in this mode. See [Google authentication setup](docs/AUTHENTICATION.md). The existing server remains in backward-compatible token mode until operator cutover.
+**Google Workspace sign-in (opt-in):** set `ANYFLIP_AUTH_MODE=google` after configuring an HTTPS hostname and Google OAuth Web Client. Only signed, verified Google Workspace accounts in `@rcat.ac.th` may use the GUI; local passwords, Admin accounts and Access Token fields are not used in this mode. See [Google authentication setup](docs/IDENTITY_AND_ACCESS.md). The existing server remains in backward-compatible token mode until operator cutover.
 
 The same Go binary includes an authenticated browser interface. A LAN-only
 self-hosted deployment was operator-confirmed working on 2026-10-28 after
@@ -256,6 +256,8 @@ in-memory queue limited to 12 pending jobs / 2 active downloads. The later
 Google Workspace mode and RBAC are documented separately. Consult [GitHub Issues](https://github.com/yiwssx/anyflip-downloader/issues) for approved work and acceptance status; prior operator acceptance is recorded in [#68](https://github.com/yiwssx/anyflip-downloader/issues/68), [#69](https://github.com/yiwssx/anyflip-downloader/issues/69), [#93](https://github.com/yiwssx/anyflip-downloader/issues/93) and [#130](https://github.com/yiwssx/anyflip-downloader/issues/130). The [retired development ledger](https://github.com/yiwssx/anyflip-downloader/blob/8a9855ac3513fa8d122b35e3171be86ab2c441ef/docs/DEVELOPMENT_TRACKER.md) is dated evidence only, not a work queue.
 
 ### Docker Compose + Apache production deployment recipe
+
+See the [documentation map](docs/README.md) for canonical architecture, processing, identity, operations and QA.
 
 See [Ubuntu deployment runbook](docs/WEB_DEPLOYMENT.md) for a non-root Docker image,
 Compose with a **127.0.0.1:8094-only host port**, HTTPS Apache reverse proxy,

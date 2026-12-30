@@ -15,4 +15,4 @@ description: Use to diagnose anyflip.rcat.ac.th or LAN downloader incidents, job
 7. Reproduce safely with synthetic/authorized fixtures, isolate one failure boundary, add regression tests, submit focused PR, and report whether the live host has actually been retested.
 
 ## References
-docs/DNS_O2O_INCIDENT.md, docs/CONTROLLED_TUNNEL_FALLBACK.md, docs/HOST_ACCEPTANCE.md, docs/WEB_DEPLOYMENT.md and docs/GOOGLE_CUTOVER.md.
+docs/INGRESS_OPERATIONS.md, docs/INGRESS_OPERATIONS.md, docs/HOST_OPERATIONS.md, docs/WEB_DEPLOYMENT.md and docs/ACCESS_OPERATIONS.md.

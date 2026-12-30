@@ -34,6 +34,6 @@ college service, other users' data or third-party sites without authorization.
 - Operator-run quota volumes, port binding, Cloudflare Tunnel and DNS are
   intentionally outside GitHub Actions access.
 
-See [authentication](docs/AUTHENTICATION.md),
-[RBAC operations](docs/RBAC_OPERATIONS.md) and
+See [authentication](docs/IDENTITY_AND_ACCESS.md),
+[RBAC operations](docs/ACCESS_OPERATIONS.md) and
 [release gates](docs/RELEASE_CHECKLIST.md).
