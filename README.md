@@ -251,10 +251,9 @@ HTTP API: `POST /api/jobs` with JSON `{"url":"...","title":"...","threads":3}`
 creates a job; `GET /api/jobs/{id}` retrieves progress;
 `POST /api/jobs/{id}/cancel` requests cancellation; and
 `GET /api/jobs/{id}/download` returns the verified PDF. The health endpoint
-is `GET /healthz`. The MVP supports one shared administrator token and an
-in-memory queue limited to 12 pending jobs / 2 active downloads. It does **not**
-yet provide separate per-user accounts, durable queue persistence, OCR, or
-production deployment. See `docs/DEVELOPMENT_TRACKER.md` for remaining work.
+is `GET /healthz`. The legacy token-mode MVP supports one shared administrator token and an
+in-memory queue limited to 12 pending jobs / 2 active downloads. The later
+Google Workspace mode and RBAC are documented separately. Consult [GitHub Issues](https://github.com/yiwssx/anyflip-downloader/issues) for approved work and acceptance status; prior operator acceptance is recorded in [#68](https://github.com/yiwssx/anyflip-downloader/issues/68), [#69](https://github.com/yiwssx/anyflip-downloader/issues/69), [#93](https://github.com/yiwssx/anyflip-downloader/issues/93) and [#130](https://github.com/yiwssx/anyflip-downloader/issues/130). The [retired development ledger](https://github.com/yiwssx/anyflip-downloader/blob/8a9855ac3513fa8d122b35e3171be86ab2c441ef/docs/DEVELOPMENT_TRACKER.md) is dated evidence only, not a work queue.
 
 ### Docker Compose + Apache production deployment recipe
 

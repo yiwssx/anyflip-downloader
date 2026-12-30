@@ -1,7 +1,7 @@
 # AnyFlip DNS / SaaS-O2O incident diagnostics
 
 Incident: https://github.com/yiwssx/new-www.rcat.ac.th/issues/786
-Cross-project DNS tracker: https://github.com/yiwssx/new-www.rcat.ac.th/blob/main/docs/workstreams/dns-cross-project-integrity-tracker.md
+Cross-project incident status and evidence: https://github.com/yiwssx/new-www.rcat.ac.th/issues/786 (use the website issue record, not a duplicate tracker).
 
 ## Confirmed constraints — do not ask owner to reconfirm
 - Institutional authoritative zone rcat.ac.th uses maria/kirk in its domain operator account.

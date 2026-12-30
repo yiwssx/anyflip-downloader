@@ -23,7 +23,7 @@ of independent access to the running Ubuntu host.
 
 ## Versioned repository baseline
 
-- Work in topic branches and PRs, CODEOWNERS, PR/Issue templates.
+- Work in topic branches and PRs, CODEOWNERS, PR/Issue templates. Use GitHub Issues as the only work-status ledger, one existing master per approved workstream, and link PR, CI, deployment and acceptance evidence. Markdown documents retain technical contracts, runbooks and historical evidence, not duplicate status or work checklists.
 - Require successful build and Docker Compose smoke on main.
   Browser E2E is path-conditional: do not make it universally required until
   it is scheduled on every PR (otherwise absent checks can block a merge).

@@ -18,7 +18,7 @@ Skills เหล่านี้เป็นไฟล์เฉพาะ Repositor
 | หน้าเว็บ, Branding, Accessibility, Browser E2E | `$anyflip-web-ui` |
 | Ubuntu, Docker, Storage Quota, Tunnel, Rollback | `$anyflip-docker-ops` |
 | Security Audit, SSRF, Authentication, Secrets | `$anyflip-security-review` |
-| CI, PR, Vulnerability, Release, Tracker | `$anyflip-ci-release` |
+| CI, PR, Vulnerability, Release, Issue evidence | `$anyflip-ci-release` |
 | แก้ Incident, อ่าน Log, CLI/Web แตกต่าง | `$anyflip-incident-triage` |
 
 ## ตรวจสอบและอัปเดต

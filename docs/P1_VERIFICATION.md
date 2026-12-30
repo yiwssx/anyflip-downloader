@@ -1,10 +1,11 @@
 # P1 — Image fidelity and PDF acceptance matrix
 
-**Status (2026-10-28): CI binary regressions are merged; target-host book fidelity is NOT accepted.**
+**Evidence snapshot (2026-10-28): CI binary regressions were merged; target-host book fidelity was not independently accepted at this checkpoint.** This dated technical matrix and walkthrough are not a current work tracker or a request to repeat acceptance. Current authorized work and its disposition belong to GitHub Issues.
 Related PRs: [#19](https://github.com/yiwssx/anyflip-downloader/pull/19),
 [#22](https://github.com/yiwssx/anyflip-downloader/pull/22),
 [#23](https://github.com/yiwssx/anyflip-downloader/pull/23).
-Master tracker: [DEVELOPMENT_TRACKER.md](DEVELOPMENT_TRACKER.md).
+Historical evidence: [retired development ledger](https://github.com/yiwssx/anyflip-downloader/blob/8a9855ac3513fa8d122b35e3171be86ab2c441ef/docs/DEVELOPMENT_TRACKER.md).
+Current work: [GitHub Issues](https://github.com/yiwssx/anyflip-downloader/issues).
 
 This project creates **image-based PDFs**, not the original AnyFlip PDF with
 editable text/vector layers. Only perform live checks against books for which
@@ -13,7 +14,7 @@ access controls, authentication or publisher restrictions.
 
 ## Verification matrix
 
-| Gate | Expected evidence | Current status |
+| Gate | Expected evidence | Evidence at 2026-10-28 |
 | --- | --- | --- |
 | P1-A1 JPEG, PNG, WebP | Real file bytes imported via pdfcpu, 3-page PDF validates, no damaged output | CI passed #19 |
 | P1-A2 Corrupt/missing page | Broken data fails closed; no incomplete final PDF | CI passed #19/#23 |
@@ -84,8 +85,8 @@ is never grounds for fallback.
    alternate selection; 401/403/429 must never become a bypass.
 8. Record environment, Go/pdfcpu image versions, PDF page-count evidence,
    duration and resource observations, regression results and operator decision
-   in an internal test record. Update the master tracker only when each
-   corresponding gate has evidence.
+   in an internal test record. Update the relevant GitHub Issue for an
+   authorized acceptance scope only when each corresponding gate has evidence.
 
 ## Release guardrails
 

@@ -1,6 +1,6 @@
 # Google Workspace RBAC — Security design and API contract
 
-**Issues:** #69 parent, #70 policy, #71 persistence. **Status:** code merged to `main` via PRs #79–#85; NOT production-enabled. Google SSO operator cutover #68 remains a separate mandatory gate.
+**Issues:** [#69](https://github.com/yiwssx/anyflip-downloader/issues/69) parent, [#70](https://github.com/yiwssx/anyflip-downloader/issues/70) policy, [#71](https://github.com/yiwssx/anyflip-downloader/issues/71) persistence. This is the design/API contract; the original code-only baseline preceded the separate operator-reported SSO/RBAC acceptance recorded in [#68](https://github.com/yiwssx/anyflip-downloader/issues/68) and [#69](https://github.com/yiwssx/anyflip-downloader/issues/69). Consult the Issues for execution status; configuration changes and release approval remain operator-controlled.
 
 ## Identity and privilege boundaries
 

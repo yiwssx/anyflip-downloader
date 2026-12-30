@@ -31,4 +31,4 @@ This is a **selective reconciliation, not a Git-history sync**. Do not merge `up
 - No Production deploy, restart, OAuth change, Docker/volume action, DNS change, role change, or local host checkout modification is part of this task.
 - The persisted fork behind count represents **ancestry**, not a definitive unresolved functional defect. Reassess future upstream commits against the same trust boundaries.
 
-Reviewed against the live `AGENTS.md` and `docs/DEVELOPMENT_TRACKER.md`; completed operator acceptance is not reopened.
+Reviewed at the stated baseline against the then-current `AGENTS.md` and [historical development ledger at the review commit](https://github.com/yiwssx/anyflip-downloader/blob/399e731b9551f8ecca34317f81ff72884b9d3f6d/docs/DEVELOPMENT_TRACKER.md); completed operator acceptance is not reopened.
