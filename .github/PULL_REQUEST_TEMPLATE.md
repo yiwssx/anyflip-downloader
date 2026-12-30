@@ -1,5 +1,5 @@
 ## Summary
-<!-- What changed, why, and which issue/tracker entry is affected? -->
+<!-- What changed, why, and which GitHub Issue is affected (if applicable)? -->
 
 ## Scope and risk
 - [ ] Production deployment, service restart, DNS/Tunnel, quota and host-local Compose are unchanged
@@ -18,5 +18,5 @@
 - Deployment required? No / Operator-controlled separately
 - Operator approval, physical QA and rollback evidence (when applicable):
 
-## Issue / tracker
-<!-- Closes #... only for fully completed scope; otherwise use References #... -->
+## GitHub Issue
+<!-- References #... by default. Closes #... only if all approved issue acceptance criteria are already evidenced; do not close multi-step or host-gated scope automatically merely on merge. Record verified status in the Issue, not a Markdown tracker. -->

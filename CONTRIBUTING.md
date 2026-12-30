@@ -6,13 +6,13 @@ service. Read [AGENTS.md](AGENTS.md) and [SECURITY.md](SECURITY.md) first.
 
 ## Workflow
 
-1. Open an issue using an existing template or link a tracker item.
+1. Use the existing GitHub Issue for the approved workstream or open one with an existing template when a genuinely new task needs tracking. Do not open duplicate Issues or maintain a parallel Markdown tracker.
 2. Create a topic branch from current main; do not push directly to main.
 3. Keep changes narrowly scoped and use clear, conventional-style commit titles.
 4. Open a pull request using the repository template and wait for required CI.
 5. For changes affecting access control, stored data, PDFs, deployment or
    infrastructure, include rollback details and operator/physical acceptance.
-6. Do not merge a PR with failing required checks or present CI as production proof.
+6. Do not merge a PR with failing required checks or present CI as production proof. Record completion and remaining acceptance in the relevant Issue, distinguishing code/CI evidence from operator/runtime evidence.
 
 ## Local validation
 
