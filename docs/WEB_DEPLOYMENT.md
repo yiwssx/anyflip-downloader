@@ -100,7 +100,7 @@ This is a regression gate only; actual phone/desktop browser QA, user-hosted Doc
 
 ## Host acceptance and real disk quotas
 
-For the **existing** operator-customized LAN deployment, follow [HOST_ACCEPTANCE.md](HOST_ACCEPTANCE.md). It includes a token-free **read-only** `scripts/verify-host-readiness.sh` preflight and the specific physical evidence needed before closing storage, restart, authorized-book and browser gates. The preflight uses an explicit no-credentials opt-in for LAN HTTP and will **not** configure a hard quota or change the named volume.
+For the **existing** operator-customized LAN deployment, follow [HOST_OPERATIONS.md](HOST_OPERATIONS.md). It includes a token-free **read-only** `scripts/verify-host-readiness.sh` preflight and the specific physical evidence needed before closing storage, restart, authorized-book and browser gates. The preflight uses an explicit no-credentials opt-in for LAN HTTP and will **not** configure a hard quota or change the named volume.
 
 GitHub CI separately tests synthetic stale PDF stage cleanup after forcibly killing only an ephemeral runner container. That CI evidence cannot substitute for an OS-enforced filesystem hard quota or operator-host recovery test.
 

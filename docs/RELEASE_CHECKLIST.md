@@ -93,7 +93,7 @@ The fixed hook accepts **only** `deploy <40hex source SHA> sha256:<local Docker 
 
 - [ ] Publisher-authorized real-book complete PDF page-count/quality, crop, Thai legibility and mixed-orientation checks on at least two PDF viewers
 - [ ] Physical browser QA on desktop and mobile, including start, cancel, failure and download flows
-- Historical evidence, not a per-candidate checkbox: the operator confirmed the LAN migration into a separate size-bounded ext4 filesystem: active Docker named volume reported **5.8 GiB** at `/data/jobs`, matching the 6 GiB loopback image; systemd mount dependency, container health and HTTP 200 were observed. **Scoped LAN infrastructure task closed 2026-11-01.** See [host acceptance guide](HOST_ACCEPTANCE.md).
+- Historical evidence, not a per-candidate checkbox: the operator confirmed the LAN migration into a separate size-bounded ext4 filesystem: active Docker named volume reported **5.8 GiB** at `/data/jobs`, matching the 6 GiB loopback image; systemd mount dependency, container health and HTTP 200 were observed. **Scoped LAN infrastructure task closed 2026-11-01.** See [host acceptance guide](HOST_OPERATIONS.md).
 - [ ] Controlled ENOSPC/low-space, simultaneous downloads, real interruption/retention, mount-loss fail-closed behavior, and recovery/rollback drill remain **unverified release gates**. This checkbox is not satisfied by `df` capacity or healthy startup alone.
 - [ ] Run token-free `scripts/verify-host-readiness.sh` from the actual Ubuntu deployment directory; inspect logs privately for redaction. Optional `scripts/verify-web-deployment.sh` authenticated probes require loopback/HTTPS, never plain LAN HTTP.
 - [ ] Review LAN port `10.10.1.100:8094` and token handling. Do not enable public access without an independently reviewed HTTPS proxy, access control, trusted-client rate limiting, firewall and monitoring
@@ -106,7 +106,7 @@ The fixed hook accepts **only** `deploy <40hex source SHA> sha256:<local Docker 
 3. Build/deploy a previously accepted commit and rerun health, auth and file checks; do not execute `docker compose down -v`.
 4. Check for new/old binary state incompatibility; never assume in-memory Web jobs survive restart.
 
-See [P1 verification](P1_VERIFICATION.md), [deployment runbook](WEB_DEPLOYMENT.md) and [GitHub Issues](https://github.com/yiwssx/anyflip-downloader/issues) for authorized release scope and live status. Historical closeout evidence is preserved in [the retired development ledger](https://github.com/yiwssx/anyflip-downloader/blob/8a9855ac3513fa8d122b35e3171be86ab2c441ef/docs/DEVELOPMENT_TRACKER.md).
+See [P1 verification](PDF_PROCESSING.md), [deployment runbook](WEB_DEPLOYMENT.md) and [GitHub Issues](https://github.com/yiwssx/anyflip-downloader/issues) for authorized release scope and live status. Historical closeout evidence is preserved in [the retired development ledger](https://github.com/yiwssx/anyflip-downloader/blob/8a9855ac3513fa8d122b35e3171be86ab2c441ef/docs/DEVELOPMENT_TRACKER.md).
 
 ## Manual signed Staging Docker archive — source-only release path (11 Nov 2026)
 

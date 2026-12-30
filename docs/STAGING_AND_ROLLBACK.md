@@ -1,11 +1,17 @@
-# AnyFlip — Two signed Staging versions and safe rollback boundary
+# Signed Staging versions and controlled rollback
+
+Staging evidence, candidate custody, release authority and Host execution are distinct; use only exact signed candidates and the scoped executor. The November source proposal below is preserved as an explicit dated technical boundary; check the authoritative issue/control evidence for current approval.
+
+Work status and accepted closure are governed by [GitHub Issues](https://github.com/yiwssx/anyflip-downloader/issues), not by this technical document. Historical evidence is not new authorization.
+
+## Version-pair custody, gate and rollback contracts
 
 **Status (11 November 2026): prepared, NOT executable.** This document does
 not authorize Docker, Host changes, source publishing, Production, or a new
 GitHub Approval. Historical evidence is reused; only new trust boundaries
 need one proof each.
 
-## What is already proven
+### What is already proven
 
 - Human-approved, one-time AnyFlip `resume` on the **same** pinned Stage
   image: [RCAT Control Issue #48](https://github.com/yiwssx/rcat-deployment-control/issues/48).
@@ -33,7 +39,7 @@ need one proof each.
   downloaded artifact outside Actions was not completed in that inspection;
   the attestation verification *inside the trusted workflow* succeeded.
 
-## Real blockers: no false two-version claim
+### Real blockers: no false two-version claim
 
 - A **second signed image archive from a different, genuine `main`
   source commit** has not yet been generated, downloaded and verified.
@@ -52,7 +58,7 @@ need one proof each.
   human approval (from + to source/image IDs, direction, backup reference) are
   still required. Stage timer stays disabled.
 
-## Read-only input gate (after two real signed candidates exist)
+### Read-only input gate (after two real signed candidates exist)
 
 Store the two *unpacked* image archives and a manually reviewed
 `version-pair.json` in the **same private verification directory**. The
@@ -95,7 +101,7 @@ Production, emits a canonical `version_pair_sha256` for a future **separate**
 Host authorization, and cannot start or modify Docker. A `PASS` here is a
 **source input gate only**, never Host/rollback acceptance.
 
-## Minimum remaining operator-safe execution gates
+### Minimum remaining operator-safe execution gates
 
 1. **Preflight & identity:** ensure both signed archive sources and image IDs
    remain available, inspected and separately root-pinned; import neither
@@ -132,7 +138,7 @@ Host authorization, and cannot start or modify Docker. A `PASS` here is a
 new paid service, public package publication, background polling or re-running
 accepted Diagnostics/CI/old Staging recovery evidence.
 
-## 11 Nov 2026 — bounded Host recovery and fixed version-switch SOURCE, not installed
+### 11 Nov 2026 — bounded Host recovery and fixed version-switch SOURCE, not installed
 
 The new `deploy/staging/stopped-stage-snapshot.py` prepares one protected
 legacy Stage volume snapshot and verifies restoration into a **new, labelled,
@@ -199,7 +205,7 @@ Diagnostics Agent, or existing Staging Executor permissions change in
 this source-only PR.
 
 
-## 12 Nov 2026 — one-shot signed pair intake source (Host not yet touched)
+### 12 Nov 2026 — one-shot signed pair intake source (Host not yet touched)
 
 `scripts/accept-signed-stage-pair.py` is a narrowly scoped, **root-only,
 explicitly authorized artifact-intake** adapter. It accepts exactly the

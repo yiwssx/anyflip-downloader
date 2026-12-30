@@ -32,7 +32,7 @@ The preview runs at the local Vite server only. It deliberately **does not** cal
 
 **Never alter** `compose.quota.yaml`, `anyflip-quota.service`, private RBAC store, job volumes, OAuth secrets, Cloudflare Tunnel, DNS, existing LAN port or production images as a side effect of this work.
 
-Follow [Issue #130](https://github.com/yiwssx/anyflip-downloader/issues/130), `AGENTS.md`, and [ADR-SUI-001](../docs/SUI_SVELTE_DESIGN_SYSTEM.md).
+Follow [Issue #130](https://github.com/yiwssx/anyflip-downloader/issues/130), `AGENTS.md`, and [ADR-SUI-001](../docs/FRONTEND_DESIGN.md).
 
 ## Isolated functional entrypoints (SUI-02)
 

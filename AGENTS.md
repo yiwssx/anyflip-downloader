@@ -37,4 +37,4 @@ Codex discovers scoped skills in .agents/skills/ automatically. Select only the 
 - anyflip-incident-triage — reproducible incident diagnosis from Web job to container.
 
 ## Primary runbooks
-docs/P1_VERIFICATION.md; docs/GOOGLE_CUTOVER.md; docs/RBAC_OPERATIONS.md; docs/HOST_ACCEPTANCE.md; docs/RELEASE_CHECKLIST.md; docs/WEB_DEPLOYMENT.md.
+docs/PDF_PROCESSING.md; docs/ACCESS_OPERATIONS.md; docs/ACCESS_OPERATIONS.md; docs/HOST_OPERATIONS.md; docs/RELEASE_CHECKLIST.md; docs/WEB_DEPLOYMENT.md.

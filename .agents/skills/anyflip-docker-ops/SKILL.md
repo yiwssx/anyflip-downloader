@@ -6,7 +6,7 @@ description: Use for Docker Compose, non-root containers, pdfcpu HOME failures, 
 # anyflip-docker-ops
 
 ## Protect the production data plane
-- Inspect docs/HOST_ACCEPTANCE.md, docs/WEB_DEPLOYMENT.md, docs/GOOGLE_CUTOVER.md and docs/RBAC_OPERATIONS.md first.
+- Inspect docs/HOST_OPERATIONS.md, docs/WEB_DEPLOYMENT.md, docs/ACCESS_OPERATIONS.md and docs/ACCESS_OPERATIONS.md first.
 - The stock compose.web.yaml is a template, NOT the complete live configuration. The operator has a quota-aware compose.quota.yaml, anyflip-quota.service, private .env, persistent named volumes and a customized LAN bind at 10.10.1.100:8094.
 - Never overwrite those host files, run docker compose down -v, unmount the quota, delete job volumes, alter DNS/Tunnel or force Git reset to resolve a merge problem. Deploy only with an approved change window and backup/rollback path.
 - Preserve non-root UID, read_only root, drop capabilities, no-new-privileges and bounded resources. pdfcpu must use writable HOME/XDG_CONFIG_HOME in the existing managed volume.
