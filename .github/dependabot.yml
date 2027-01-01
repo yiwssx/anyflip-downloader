@@ -39,3 +39,19 @@ updates:
       docker-minor-patch:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+
+  # Svelte dependencies were previously omitted. Browser pin changes need
+  # separate PR for compatibility review before changing the strict-CSP baseline.
+  - package-ecosystem: "npm"
+    directory: "/frontend"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "10:00"
+      timezone: "Asia/Bangkok"
+    open-pull-requests-limit: 5
+    groups:
+      frontend-minor-patch:
+        patterns: ["*"]
+        exclude-patterns: ["playwright", "playwright-core"]
+        update-types: ["minor", "patch"]

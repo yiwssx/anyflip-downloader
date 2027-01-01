@@ -1,7 +1,7 @@
 # Staging image assembled ONLY from a verified signed linux-amd64 Web/CLI
 # executable. Prepare the context with scripts/prepare-signed-web-staging.sh.
 # This recipe alone does not authenticate artifacts, run a service or deploy.
-FROM alpine:3.22
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 ARG SOURCE_COMMIT
 LABEL org.opencontainers.image.revision="${SOURCE_COMMIT}"
 RUN apk add --no-cache ca-certificates \
