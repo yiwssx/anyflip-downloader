@@ -408,6 +408,42 @@ def required_push_ci(source, api):
     return True
 
 
+
+# One owner-reviewed publication of maintenance #175. The runtime tree already
+# merged before a publication window was opened; this direct child changes
+# only the signing admission and its tests. This does not extend component
+# recurrence to manifests, lockfiles or Docker recipes.
+DEPENDENCY_175_PARENT = "1972989fee06b613f3e7a82edffd49fb61a6d0b6"
+DEPENDENCY_175_TREE = "3efccc0959848ad09e60bdf67979553147b82585"
+DEPENDENCY_175_VERSION = "v0.2.0-rc.123"
+DEPENDENCY_PUBLICATION_OLD = {
+    b".github/workflows/release.yml": "1ddeb57229d60fdc9ca597c8dfc60c6a7beff9cc",
+    b"scripts/anyflip-pilot-publisher.py": "08e66da509f4637f4dd95b339c224e9e327b2290",
+    b"tests/test_anyflip_pilot_publisher.py": "1975da16773ebe081602c232ef55ef2ddd1374c2",
+}
+
+
+def dependency_publication(env, base, source, start, end, now, git, api, rows):
+    # An exact direct-parent owner enrollment only. The existing branch,
+    # event, actor, attempt, unforced push and clean-tree checks have run.
+    need(base == DEPENDENCY_175_PARENT
+         and env.get("CANDIDATE_VERSION") == DEPENDENCY_175_VERSION
+         and end <= start + timedelta(hours=2)
+         and git("rev-parse", base + "^{tree}").strip() == DEPENDENCY_175_TREE.encode())
+    edits = regular_edits(rows)
+    need(set(edits) == set(DEPENDENCY_PUBLICATION_OLD)
+         and all(edits[path][0] == old for path, old in DEPENDENCY_PUBLICATION_OLD.items()))
+    need(api is not None)
+    prs = api("/commits/" + source + "/pulls?per_page=100")
+    need(type(prs) is list and len(prs) == 1 and type(prs[0]) is dict)
+    number = prs[0].get("number")
+    need(type(number) is int and number > 175)
+    # The caller-provided independently reviewed head/tree, not information
+    # derived from the just-pushed candidate, must match the actual owner merge.
+    reviewed_merge(env, source, start, now, git, api, number=number)
+    return "merged-pr"
+
+
 def validate(env, event, git, now, api=None):
     base, source = env.get("PILOT_BASE",""), env.get("GITHUB_SHA","")
     product = base.startswith("reviewed-product:")
@@ -436,6 +472,8 @@ def validate(env, event, git, now, api=None):
         need(rc <= 999999999)
         return "v0.2.0-rc." + str(rc)
     raw=git("diff-tree","--no-commit-id","--raw","-r","-z","--no-renames","--no-abbrev",base,source,"--").split(b"\0")
+    if base == DEPENDENCY_175_PARENT:
+        return dependency_publication(env, base, source, start, end, now, git, api, raw)
     need(len(raw)==3 and raw[1]==PATH and raw[2]==b"")
     pair=re.fullmatch(rb":100644 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) M",raw[0])
     need(pair is not None and pair[1]!=pair[2])

@@ -12,7 +12,7 @@ on:
       - 'pdf_output*_test.go'
       - 'pdf_exif*_test.go'
       - 'webp_color*_test.go'
-      # Exact forward publication repair only; publisher rejects unrelated tooling.
+      # Exact reviewed publication-only repairs; guarded by the separately enrolled publisher.
       - '.github/workflows/release.yml'
       - 'web/app.js'
       - 'web/favicon.svg'

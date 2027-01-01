@@ -651,3 +651,89 @@ class ComponentHistoryTests(ReviewedProductTests):
             bridge["merged_by"]={"id":1}
             with self.assertRaises(ValueError):
                 guard.validate(env,event,self.git,self.now,rows.__getitem__)
+
+
+
+class ExactDependency175PublicationTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone
+        self.base = guard.DEPENDENCY_175_PARENT
+        self.source, self.head, self.tree = "a"*40, "b"*40, "c"*40
+        self.now = datetime(2027, 1, 1, 12, 30, tzinfo=timezone.utc)
+        self.env = dict(PILOT_BASE=self.base, GITHUB_SHA=self.source,
+                        PILOT_REVIEWED_SOURCE="", PILOT_REVIEWED_PR_HEAD=self.head,
+                        PILOT_REVIEWED_PR_TREE=self.tree,
+                        PILOT_ISSUED_AT="2027-01-01T12:00:00Z",
+                        PILOT_EXPIRES_AT="2027-01-01T14:00:00Z",
+                        CANDIDATE_VERSION=guard.DEPENDENCY_175_VERSION,
+                        GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main",
+                        GITHUB_ACTOR="yiwssx", GITHUB_ACTOR_ID="48784420",
+                        GITHUB_TRIGGERING_ACTOR="yiwssx", GITHUB_RUN_ATTEMPT="1")
+        self.event = dict(before=self.base, after=self.source, ref="refs/heads/main",
+                          forced=False, deleted=False, repository={"id":guard.REPOSITORY_ID},
+                          sender={"id":guard.OWNER_ID})
+        rows = b"".join(b":100644 100644 " + old.encode() + b" " + b"9"*40 + b" M\x00"
+                        + path + b"\x00" for path, old in guard.DEPENDENCY_PUBLICATION_OLD.items())
+        self.raw_key = ReviewedColorTests.diff(self.base, self.source)
+        self.calls = {
+            ("rev-parse", "HEAD"): self.source.encode(),
+            ("rev-parse", self.base + "^{tree}"): guard.DEPENDENCY_175_TREE.encode(),
+            ("rev-parse", self.source + "^{tree}"): self.tree.encode(),
+            ("rev-list", "--parents", "-n", "1", self.source):
+                (self.source + " " + self.base).encode(),
+            ("status", "--porcelain"): b"",
+            self.raw_key: rows,
+        }
+        repo = dict(id=guard.REPOSITORY_ID, full_name=guard.REPOSITORY, private=False)
+        pr = dict(number=176, state="closed", merged=True, draft=False,
+                  merged_at="2027-01-01T12:20:00Z", merged_by={"id":guard.OWNER_ID},
+                  head=dict(sha=self.head, repo=repo), base=dict(ref="main", repo=repo),
+                  merge_commit_sha=self.source)
+        self.api = {"/commits/"+self.source+"/pulls?per_page=100": [pr],
+                    "/pulls/176": pr,
+                    "/git/commits/"+self.head: dict(sha=self.head, tree=dict(sha=self.tree)),
+                    "/git/ref/heads/main": dict(object=dict(sha=self.source))}
+
+    def call(self, env=None, event=None):
+        return guard.validate(env or self.env, event or self.event,
+            lambda *args: self.calls[args], self.now, self.api.__getitem__)
+
+    def test_exact_owner_publication(self):
+        self.assertEqual(self.call(), "merged-pr")
+
+    def test_refuse_scope_run_and_window_changes(self):
+        for change in (dict(CANDIDATE_VERSION="v0.2.0-rc.124"), dict(GITHUB_RUN_ATTEMPT="2"),
+                       dict(PILOT_REVIEWED_PR_HEAD=""), dict(PILOT_REVIEWED_PR_TREE=""),
+                       dict(PILOT_REVIEWED_SOURCE=self.source), dict(PILOT_EXPIRES_AT="2027-01-01T14:00:01Z")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.call(env=dict(self.env, **change))
+        with self.assertRaises(ValueError):
+            self.call(event=dict(self.event, forced=True))
+
+    def test_refuse_extra_or_changed_old_blob_and_parent_tree(self):
+        rows = self.calls[self.raw_key]
+        for altered in (rows + b":100644 100644 " + b"7"*40 + b" " + b"8"*40 + b" M\x00go.mod\x00",
+                        rows.replace(next(iter(guard.DEPENDENCY_PUBLICATION_OLD.values())).encode(), b"7"*40)):
+            self.calls[self.raw_key] = altered
+            with self.assertRaises(ValueError):
+                self.call()
+        self.calls[self.raw_key] = rows
+        self.calls[("rev-parse",self.base+"^{tree}")] = b"7"*40
+        with self.assertRaises(ValueError):
+            self.call()
+
+    def test_refuse_wrong_owner_head_current_main_and_ambiguous_pr(self):
+        pr = self.api["/pulls/176"]
+        for changes in (dict(merged_by={"id":1}), dict(head=dict(pr["head"],sha="7"*40))):
+            self.api["/pulls/176"] = dict(pr, **changes)
+            with self.assertRaises(ValueError):
+                self.call()
+        self.api["/pulls/176"] = pr
+        self.api["/git/ref/heads/main"] = dict(object=dict(sha="7"*40))
+        with self.assertRaises(ValueError):
+            self.call()
+        self.api["/git/ref/heads/main"] = dict(object=dict(sha=self.source))
+        self.api["/commits/"+self.source+"/pulls?per_page=100"] = [pr, pr]
+        with self.assertRaises(ValueError):
+            self.call()
+
